@@ -73,6 +73,10 @@ pub struct AppSecConfig {
     pub fail_open: bool,
     #[serde(default)]
     pub forward_body: bool,
+    /// Hold `/crowdsec-internal/` requests until AppSec answers. Needs
+    /// `allow_on_headers_stop_iteration` in the Envoy plugin config
+    #[serde(default)]
+    pub hold_challenge_requests: bool,
     #[serde(default = "default_max_body_size_kb")]
     pub max_body_size_kb: u32,
     // Cap on the AppSec 403-response body (challenge/ban envelope) read per call.
@@ -116,6 +120,7 @@ impl Default for AppSecConfig {
             key: String::new(),
             fail_open: false,
             forward_body: false,
+            hold_challenge_requests: false,
             max_body_size_kb: default_max_body_size_kb(),
             max_response_body_size_kb: default_max_response_body_size_kb(),
         }

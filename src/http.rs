@@ -367,6 +367,9 @@ pub struct CrowdSecHttpContext {
     appsec_pending: bool,
     appsec_done: bool,
     response_paused: bool,
+    hold_request: bool,
+    // This filter answered the client itself
+    rejected: bool,
 }
 
 impl CrowdSecHttpContext {
@@ -390,7 +393,14 @@ impl CrowdSecHttpContext {
             appsec_pending: false,
             appsec_done: false,
             response_paused: false,
+            hold_request: false,
+            rejected: false,
         }
+    }
+
+    fn reject(&mut self, status: u32, headers: Vec<(&str, &str)>, body: Option<&[u8]>) {
+        self.rejected = true;
+        self.send_http_response(status, headers, body);
     }
 
     fn appsec_request_headers(&self) -> Vec<(&str, &str)> {
@@ -464,7 +474,7 @@ impl CrowdSecHttpContext {
                 if self.config.crowdsec.appsec.async_mode || self.config.crowdsec.appsec.fail_open {
                     self.allow_and_resume();
                 } else {
-                    self.send_http_response(
+                    self.reject(
                         403,
                         vec![("content-type", "text/plain")],
                         Some(b"AppSec Access Denied"),
@@ -639,7 +649,7 @@ impl Context for CrowdSecHttpContext {
                     .iter()
                     .map(|(name, value)| (name.as_str(), value.as_str()))
                     .collect();
-                self.send_http_response(
+                self.reject(
                     sanitize_challenge_status(challenge.http_status),
                     header_refs,
                     Some(challenge.user_body_content.as_bytes()),
@@ -650,7 +660,7 @@ impl Context for CrowdSecHttpContext {
                     self.ip,
                     status
                 );
-                self.send_http_response(
+                self.reject(
                     403,
                     vec![("content-type", "text/plain")],
                     Some(b"AppSec Access Denied"),
@@ -664,7 +674,7 @@ impl Context for CrowdSecHttpContext {
                 self.allow_and_resume();
             } else {
                 log::warn!("Fail open disabled, denying request");
-                self.send_http_response(
+                self.reject(
                     403,
                     vec![("content-type", "text/plain")],
                     Some(b"AppSec Access Denied"),
@@ -703,7 +713,7 @@ impl HttpContext for CrowdSecHttpContext {
                 {
                     return Action::Continue;
                 }
-                self.send_http_response(
+                self.reject(
                     if self.config.crowdsec.lapi.enabled && !self.config.crowdsec.lapi.fail_open {
                         503
                     } else {
@@ -731,7 +741,7 @@ impl HttpContext for CrowdSecHttpContext {
         match lapi_admission(self, &self.config.crowdsec.lapi, &self.ip) {
             Admission::Allow => {}
             Admission::Banned => {
-                self.send_http_response(
+                self.reject(
                     403,
                     vec![("content-type", "text/plain")],
                     Some(b"LAPI Access Denied"),
@@ -739,7 +749,7 @@ impl HttpContext for CrowdSecHttpContext {
                 return Action::Pause;
             }
             Admission::Unavailable => {
-                self.send_http_response(
+                self.reject(
                     503,
                     vec![("content-type", "text/plain")],
                     Some(b"LAPI unavailable"),
@@ -789,6 +799,17 @@ impl HttpContext for CrowdSecHttpContext {
 
         if self.request_has_body() {
             if !end_of_stream {
+                // Only on request: without allow_on_headers_stop_iteration in the Envoy
+                // plugin config, pausing here stops the body callbacks and the request hangs
+                let appsec = &self.config.crowdsec.appsec;
+                if appsec.hold_challenge_requests
+                    && !appsec.async_mode
+                    && self.path.starts_with("/crowdsec-internal/")
+                {
+                    log::info!("Challenge request, holding it until AppSec answers");
+                    self.hold_request = true;
+                    return Action::Pause;
+                }
                 log::info!("Request has a body, waiting for body data");
                 return Action::Continue;
             }
@@ -827,6 +848,18 @@ impl HttpContext for CrowdSecHttpContext {
         // AppSec already decided, let body flow
         if self.appsec_done {
             return Action::Continue;
+        }
+
+        if self.hold_request {
+            let max = self.max_body_size();
+            if let Some(body) = self.get_http_request_body(0, body_size.min(max)) {
+                self.body_data = body;
+            }
+            if self.body_data.len() >= SNIFF_PREFIX {
+                self.decide_body_forwarding();
+            }
+            self.finalize_and_dispatch(end_of_stream);
+            return Action::Pause;
         }
 
         // Nothing left to buffer: either this body is not ours to inspect, or the sniff
@@ -884,8 +917,34 @@ impl HttpContext for CrowdSecHttpContext {
         Action::Continue
     }
 
+    fn on_http_response_body(&mut self, _body_size: usize, _end_of_stream: bool) -> Action {
+        if self.response_paused && !self.appsec_done && !self.rejected {
+            return Action::Pause;
+        }
+        Action::Continue
+    }
+
+    fn on_http_response_trailers(&mut self, _num_trailers: usize) -> Action {
+        if self.response_paused && !self.appsec_done && !self.rejected {
+            return Action::Pause;
+        }
+        Action::Continue
+    }
+
     fn on_http_response_headers(&mut self, _num_headers: usize, _end_of_stream: bool) -> Action {
-        if self.appsec_pending && !self.config.crowdsec.appsec.async_mode {
+        let appsec = &self.config.crowdsec.appsec;
+        if !appsec.enabled || appsec.async_mode || self.appsec_done || self.rejected {
+            return Action::Continue;
+        }
+        // The origin can answer while the request body is still arriving, and letting that
+        // response through would skip the verdict. Ask AppSec now, with what has been
+        // received: Envoy stops delivering the body once the origin has answered, so
+        // there is nothing to wait for.
+        if !self.appsec_pending {
+            self.decide_body_forwarding();
+            self.send_appsec_event();
+        }
+        if self.appsec_pending || self.rejected {
             log::info!("AppSec pending, pausing response");
             self.response_paused = true;
             return Action::Pause;
