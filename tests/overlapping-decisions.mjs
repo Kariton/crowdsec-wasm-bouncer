@@ -9,8 +9,9 @@ const module = new WebAssembly.Module(readFileSync(new URL(
     "../target/wasm32-wasip1/release/crowdsec_wasm_bouncer.wasm", import.meta.url
 )));
 
-function filter(maxRanges = 4096) {
-    const shared = new Map();
+function filter(maxRanges = 4096, shared = new Map()) {
+    const reports = [];
+    let conflict;
     const config = JSON.stringify({ crowdsec: {
         lapi: { enabled: true, cluster: "lapi", sync_freq: 1, key: "test", max_range_decisions: maxRanges },
         appsec: { enabled: false, cluster: "appsec", key: "test" },
@@ -63,7 +64,7 @@ function filter(maxRanges = 4096) {
         proxy_set_shared_data(key, size, ptr, len, cas) {
             const name = read(key, size);
             const version = shared.get(name)?.version ?? 0;
-            if (cas && cas !== version) return 8; // CasMismatch
+            if (name === conflict || (cas && cas !== version)) return 8; // CasMismatch
             if (ptr) {
                 const data = Buffer.from(memory().subarray(ptr, ptr + len));
                 shared.set(name, { data, version: version + 1 });
@@ -73,7 +74,14 @@ function filter(maxRanges = 4096) {
             return 0;
         },
         proxy_send_local_response(code) { status = code; return 0; },
-        proxy_log: () => 0,
+        proxy_log(level, ptr, len) {
+            const message = read(ptr, len);
+            if (message.startsWith("LAPI sync mode=")) {
+                const fields = message.slice("LAPI sync ".length).split(" ");
+                reports.push(Object.fromEntries(fields.map(pair => pair.split("="))));
+            }
+            return 0;
+        },
         proxy_set_tick_period_milliseconds: () => 0,
         proxy_set_effective_context: () => 0,
         environ_sizes_get: () => 0,
@@ -91,6 +99,14 @@ function filter(maxRanges = 4096) {
     assert.equal(wasm.proxy_on_configure(1, Buffer.byteLength(config)), 1);
 
     return {
+        failWrite(key) { conflict = key; },
+        expectSync(expected) {
+            assert.equal(reports.length, 1);
+            const report = reports.shift();
+            for (const [key, value] of Object.entries(expected)) {
+                assert.equal(report[key], String(value), key);
+            }
+        },
         advance(ms) { now += ms; },
         sync(add, deleted = [], responseStatus = 200) {
             this.syncRaw(JSON.stringify({ new: add, deleted }), responseStatus);
@@ -120,6 +136,52 @@ function ban(value, duration = "1h") {
     const scope = value.includes("/") ? "Range" : "Ip";
     return { type: "ban", scope, value, duration, scenario: "overlap" };
 }
+
+test("sync diagnostics track effective targets and last success across workers", () => {
+    const shared = new Map();
+    const first = filter(1, shared);
+    const second = filter(1, shared);
+    const bans = [
+        ban("192.0.2.9/32"), ban("2001:db8::1/128"),
+        { ...ban("198.51.100.1/24"), scope: "Ip", origin: "lists" },
+        ban("2001:db8:1::/48"),
+    ];
+    first.sync(bans);
+    const last = 1_700_000_001_000;
+    first.expectSync({
+        mode: "full", outcome: "success", status: 200, last_success_ms: last,
+        new_ip4: 1, new_ip6: 1, new_range4: 1, new_range6: 1, corrected: 1, applied: 4,
+    });
+    second.advance(1000);
+    second.sync([
+        ban("bad"), ban("192.0.2.2", "-1s"), ban("192.0.2.3", "bad"),
+        { ...ban("10.0.0.0/8"), scope: "Ip" }, { ...ban("192.0.2.4"), type: "captcha" },
+    ], bans);
+    second.expectSync({
+        mode: "incremental", outcome: "partial", last_success_ms: last,
+        deleted_ip4: 1, deleted_ip6: 1, deleted_range4: 1, deleted_range6: 1,
+        invalid: 1, expired: 1, default_ttl: 1, scope_skipped: 1, unsupported: 1, applied: 1,
+    });
+    second.syncRaw("{");
+    second.expectSync({ outcome: "failed", error: "json", bytes: 1, last_success_ms: last });
+    second.sync([]);
+    second.expectSync({ mode: "full", outcome: "success", last_success_ms: last + 3000 });
+});
+
+test("sync diagnostics count only published writes on overflow and CAS failure", () => {
+    const vm = filter(1);
+    const range = ban("10.0.0.0/8");
+    vm.sync([range, ban("192.0.2.0/24"), range, ban("198.51.100.0/24")]);
+    vm.expectSync({ outcome: "failed", error: "cap", capped: 2, applied: 0, last_success_ms: 0 });
+    vm.failWrite("crowdsec_ranges_v6_3");
+    vm.sync([range, ban("2001:db8::/32"), ban("192.0.2.9")]);
+    vm.expectSync({
+        outcome: "failed", error: "range_write", cas_conflicts: 1, applied: 1, last_success_ms: 0,
+    });
+    vm.failWrite(undefined);
+    vm.sync([range]);
+    vm.expectSync({ mode: "full", outcome: "success", applied: 1, cas_conflicts: 0 });
+});
 
 test("malformed stream responses leave host and subnet decisions unchanged", () => {
     const vm = filter();

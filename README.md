@@ -142,6 +142,33 @@ For other or missing origins, the filter skips these mismatched subnets.
 A warning summarizes both counts once per sync. Use `Range` for intentional
 subnet bans from any origin. Invalid addresses and prefixes are skipped.
 
+### LAPI sync diagnostics
+
+Each sync attempt logs one `LAPI sync` summary at completion, dispatch
+failure or timeout. It reports `mode` (full or incremental), `outcome`,
+`error`, HTTP `status`, response `bytes`, `limit_bytes` and `duration_ms`.
+A dispatch failure has status and size zero.
+
+The `new_` and `deleted_` fields count valid inputs by effective target
+(`ip4`, `ip6`, `range4`, `range6`). Host prefixes count as exact IPs.
+`corrected` counts list subnets accepted under the IP scope. `applied` counts
+additions and refreshes in successful writes, including duplicate updates.
+A later error can leave earlier writes in effect.
+
+- `success` means the sync completed. Elapsed bans, unsupported entries
+  and fallback TTLs have separate counters and do not prevent success.
+- `partial` means the sync completed with invalid addresses or prefixes,
+  mismatched subnets (`scope_skipped`), or a bookkeeping write failure.
+- `failed` means the attempt could not complete. For `error=cap`, `capped`
+  counts additions that exceeded the affected family's limit. That
+  family's update is discarded. Decision write failures also fail the sync.
+
+`write_errors` and `cas_conflicts` count shared-data errors separately.
+`last_success_ms` is the latest successful sync across workers in Unix
+milliseconds, or zero before the first success. Partial and failed attempts
+leave this timestamp unchanged. The summary does not change enforcement
+or the configured failure policy.
+
 ## Project Structure
 
 - `lib.rs` - Main entry point and exports

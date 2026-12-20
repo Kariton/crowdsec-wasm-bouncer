@@ -111,18 +111,38 @@ impl Decision {
 }
 
 #[derive(Default)]
-struct ScopeWarnings {
+struct DecisionCounts {
+    ip4: usize,
+    ip6: usize,
+    range4: usize,
+    range6: usize,
+    expired: usize,
+    invalid: usize,
+    default_ttl: usize,
+    unsupported: usize,
     corrected: usize,
     skipped: usize,
 }
 
-impl ScopeWarnings {
+impl DecisionCounts {
     fn classify(&mut self, decision: &Decision) -> Target {
         let target = decision.classify();
         match target {
-            Target::Range(..) if decision.scope.eq_ignore_ascii_case("ip") => self.corrected += 1,
+            Target::IP(IpAddr::V4(_)) => self.ip4 += 1,
+            Target::IP(IpAddr::V6(_)) => self.ip6 += 1,
+            Target::Range(v6, _) => {
+                if v6 {
+                    self.range6 += 1;
+                } else {
+                    self.range4 += 1;
+                }
+                if decision.scope.eq_ignore_ascii_case("ip") {
+                    self.corrected += 1;
+                }
+            }
             Target::ScopeMismatch => self.skipped += 1,
-            _ => {}
+            Target::Invalid => self.invalid += 1,
+            Target::Unsupported => self.unsupported += 1,
         }
         target
     }
@@ -139,11 +159,10 @@ struct IPUpdate {
 // made until serde has validated both arrays and the end of the JSON document
 #[derive(Default)]
 struct DecisionBatch<const ADD: bool> {
-    count: usize,
     ips: Vec<IPUpdate>,
     v4: Vec<Vec<u8>>,
     v6: Vec<Vec<u8>>,
-    warnings: ScopeWarnings,
+    counts: DecisionCounts,
 }
 
 impl<'de, const ADD: bool> Deserialize<'de> for DecisionBatch<ADD> {
@@ -172,8 +191,8 @@ impl<'de, const ADD: bool> Visitor<'de> for DecisionBatch<ADD> {
 
 impl<const ADD: bool> DecisionBatch<ADD> {
     fn stage(&mut self, d: Decision) {
-        self.count += 1;
         if !d.decision_type.eq_ignore_ascii_case("ban") {
+            self.counts.unsupported += 1;
             if ADD {
                 log::info!(
                     "Ignoring unsupported decision type {} for {}",
@@ -186,11 +205,13 @@ impl<const ADD: bool> DecisionBatch<ADD> {
         let ttl_ms = if ADD {
             match parse_go_duration_ms(&d.duration) {
                 Some(ms) if ms <= 0 => {
+                    self.counts.expired += 1;
                     log::debug!("Decision for {} has already elapsed, skipping", d.value);
                     return;
                 }
                 Some(ms) => Some(ms as u64),
                 None => {
+                    self.counts.default_ttl += 1;
                     log::warn!(
                         "Decision for {} has an unparseable duration {:?}, applying default TTL",
                         d.value,
@@ -202,7 +223,7 @@ impl<const ADD: bool> DecisionBatch<ADD> {
         } else {
             None
         };
-        match self.warnings.classify(&d) {
+        match self.counts.classify(&d) {
             Target::IP(ip) => self.ips.push(IPUpdate {
                 ip,
                 id: d.host_id(),
@@ -373,7 +394,44 @@ fn parse_lock_timestamp(data: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(bytes))
 }
 
+const LAST_SUCCESS_KEY: &str = "crowdsec_lapi_last_success_ms";
+
+#[derive(Default)]
+struct SyncStats {
+    bytes: usize,
+    status: u32,
+    new: DecisionCounts,
+    deleted: DecisionCounts,
+    applied: usize,
+    capped: usize,
+    write_errors: usize,
+    cas_conflicts: usize,
+}
+
+impl SyncStats {
+    fn partial(&self) -> bool {
+        self.new.invalid
+            + self.deleted.invalid
+            + self.new.skipped
+            + self.deleted.skipped
+            + self.capped
+            + self.write_errors
+            + self.cas_conflicts
+            > 0
+    }
+
+    fn record_write(&mut self, result: Result<(), Status>) -> bool {
+        match result {
+            Ok(()) => return true,
+            Err(Status::CasMismatch) => self.cas_conflicts += 1,
+            Err(_) => self.write_errors += 1,
+        }
+        false
+    }
+}
+
 pub struct CrowdSecPlugin {
+    pending_stats: SyncStats,
     config: Option<Config>,
     /// Whether the sync currently in flight from this VM is the startup pull
     pending_startup: bool,
@@ -389,6 +447,7 @@ pub struct CrowdSecPlugin {
 impl CrowdSecPlugin {
     pub fn new(context_id: u32) -> Self {
         Self {
+            pending_stats: SyncStats::default(),
             config: None,
             pending_startup: false,
             context_id,
@@ -399,6 +458,65 @@ impl CrowdSecPlugin {
             pending_token: None,
             pending_since: 0,
         }
+    }
+
+    fn response_limit(&self) -> usize {
+        self.config
+            .as_ref()
+            .map(|c| (c.crowdsec.lapi.max_body_size_kb as usize).saturating_mul(1024))
+            .unwrap_or(MAX_LAPI_RESPONSE_BODY_SIZE)
+    }
+
+    fn report_sync(&self, mut stats: SyncStats, failure: Option<&str>) {
+        let now = now_millis(self);
+        let (previous, cas) = self.get_shared_data(LAST_SUCCESS_KEY);
+        let mut last = previous
+            .as_deref()
+            .and_then(parse_lock_timestamp)
+            .unwrap_or(0);
+        if failure.is_none() && !stats.partial() && now > last {
+            if stats.record_write(self.set_shared_data(
+                LAST_SUCCESS_KEY,
+                Some(&now.to_be_bytes()),
+                cas,
+            )) {
+                last = now;
+            } else {
+                last = self
+                    .get_shared_data(LAST_SUCCESS_KEY)
+                    .0
+                    .as_deref()
+                    .and_then(parse_lock_timestamp)
+                    .unwrap_or(last);
+            }
+        }
+        let (outcome, level) = if failure.is_some() {
+            ("failed", log::Level::Error)
+        } else if stats.partial() {
+            ("partial", log::Level::Warn)
+        } else {
+            ("success", log::Level::Info)
+        };
+        let mode = if self.pending_startup {
+            "full"
+        } else {
+            "incremental"
+        };
+        log::log!(level,
+            "LAPI sync mode={} outcome={} error={} status={} bytes={} limit_bytes={} duration_ms={} \
+             new_ip4={} new_ip6={} new_range4={} new_range6={} \
+             deleted_ip4={} deleted_ip6={} deleted_range4={} deleted_range6={} \
+             applied={} expired={} invalid={} default_ttl={} unsupported={} capped={} \
+             corrected={} scope_skipped={} write_errors={} cas_conflicts={} last_success_ms={}",
+            mode, outcome, failure.unwrap_or("none"), stats.status, stats.bytes, self.response_limit(),
+            now.saturating_sub(self.pending_since),
+            stats.new.ip4, stats.new.ip6, stats.new.range4, stats.new.range6,
+            stats.deleted.ip4, stats.deleted.ip6, stats.deleted.range4, stats.deleted.range6,
+            stats.applied, stats.new.expired, stats.new.invalid + stats.deleted.invalid, stats.new.default_ttl,
+            stats.new.unsupported + stats.deleted.unsupported,
+            stats.capped, stats.new.corrected + stats.deleted.corrected, stats.new.skipped + stats.deleted.skipped,
+            stats.write_errors, stats.cas_conflicts, last
+        );
     }
 
     fn sync_decisions(&mut self) {
@@ -416,7 +534,7 @@ impl CrowdSecPlugin {
             if now.saturating_sub(self.pending_since) < 60_000 {
                 return;
             }
-            self.finish_sync(false);
+            self.finish_sync(Err("timeout"));
         }
         let frequency = self.config.as_ref().unwrap().crowdsec.lapi.sync_freq as u64 * 1000;
         if !self.sync_due(now, frequency) {
@@ -463,11 +581,11 @@ impl CrowdSecPlugin {
             let _ = self.set_shared_data(sync_lock_key, None, None);
             return;
         }
-        let _ = self.set_shared_data(
+        self.pending_stats.record_write(self.set_shared_data(
             "crowdsec_last_sync_attempt_v1",
             Some(&now.to_be_bytes()),
             None,
-        );
+        ));
         self.pending_since = now;
 
         // Decided here, under the lock, from shared state rather than a per-VM field, so
@@ -490,7 +608,7 @@ impl CrowdSecPlugin {
             Ok(token) => self.pending_token = Some(token),
             Err(e) => {
                 log::error!("failed to dispatch LAPI call: {:?}", e);
-                self.finish_sync(false);
+                self.finish_sync(Err("dispatch"));
             }
         }
     }
@@ -502,33 +620,57 @@ impl CrowdSecPlugin {
             .is_none_or(|last| now.saturating_sub(last) >= frequency)
     }
 
-    fn finish_sync(&mut self, success: bool) {
-        // A late callback must not release another worker's stolen lease
+    fn owns_sync_lock(&self) -> bool {
         let (lease, _) = self.get_shared_data("crowdsec_sync_lock");
-        if lease.as_deref().and_then(parse_lock_timestamp) == Some(self.pending_since) {
-            // A failed incremental response may already have advanced LAPI's stream.
-            // Recover with a full snapshot so missed additions cannot be lost forever.
-            if !success {
-                let _ = self.set_shared_data(STARTUP_DONE_KEY, None, None);
-            }
-            let _ = self.set_shared_data(HEALTH_KEY, Some(&[u8::from(success)]), None);
-            if success {
-                let (value, cas) = self.get_shared_data(GENERATION_KEY);
-                let next = value
-                    .as_deref()
-                    .and_then(parse_lock_timestamp)
-                    .unwrap_or(0)
-                    .wrapping_add(1);
-                if self
-                    .set_shared_data(GENERATION_KEY, Some(&next.to_be_bytes()), cas)
-                    .is_err()
-                {
-                    let _ = self.set_shared_data(HEALTH_KEY, Some(&[0]), None);
-                }
-            }
-            let _ = self.set_shared_data("crowdsec_sync_lock", None, None);
-        }
+        lease.as_deref().and_then(parse_lock_timestamp) == Some(self.pending_since)
+    }
+
+    fn finish_sync(&mut self, response: Result<(usize, usize), &'static str>) {
         self.pending_token = None;
+        let mut stats = std::mem::take(&mut self.pending_stats);
+        let mut failure = match response {
+            Ok((headers, bytes)) => {
+                stats.bytes = bytes;
+                if !self.owns_sync_lock() {
+                    self.report_sync(stats, Some("lease"));
+                    return;
+                }
+                self.apply_sync_response(headers, &mut stats).err()
+            }
+            Err(reason) => Some(reason),
+        };
+
+        // A late callback must not release another worker's stolen lease
+        if !self.owns_sync_lock() {
+            self.report_sync(stats, Some("lease"));
+            return;
+        }
+        let success = failure.is_none();
+        if !success {
+            // Recover missed incremental changes with a full snapshot
+            stats.record_write(self.set_shared_data(STARTUP_DONE_KEY, None, None));
+        }
+        if !stats.record_write(self.set_shared_data(HEALTH_KEY, Some(&[u8::from(success)]), None)) {
+            failure.get_or_insert("health");
+        }
+        if success {
+            let (value, cas) = self.get_shared_data(GENERATION_KEY);
+            let next = value
+                .as_deref()
+                .and_then(parse_lock_timestamp)
+                .unwrap_or(0)
+                .wrapping_add(1);
+            if !stats.record_write(self.set_shared_data(
+                GENERATION_KEY,
+                Some(&next.to_be_bytes()),
+                cas,
+            )) {
+                stats.record_write(self.set_shared_data(HEALTH_KEY, Some(&[0]), None));
+                failure.get_or_insert("generation");
+            }
+        }
+        stats.record_write(self.set_shared_data("crowdsec_sync_lock", None, None));
+        self.report_sync(stats, failure);
     }
 
     fn recheck_connections(&mut self) {
@@ -590,10 +732,11 @@ impl CrowdSecPlugin {
         add: &[Vec<u8>],
         remove: &[Vec<u8>],
         now: u64,
-        reset: bool,
-    ) -> Result<(), ()> {
+        stats: &mut SyncStats,
+    ) -> bool {
+        let reset = self.pending_startup;
         if !reset && add.is_empty() && remove.is_empty() {
-            return Ok(());
+            return true;
         }
         let limit = self
             .config
@@ -607,7 +750,8 @@ impl CrowdSecPlugin {
             existing.unwrap_or_default()
         };
         let update = merge_range_records(&existing, record_size, add, remove, now, limit);
-        if update.capped {
+        if update.capped != 0 {
+            stats.capped += update.capped;
             log::error!(
                 "Range decision cap ({}) reached for {}; sync failed, keeping cached ranges \
                  and applying lapi.fail_open. Raise lapi.max_range_decisions or set it to 0 \
@@ -615,19 +759,20 @@ impl CrowdSecPlugin {
                 limit,
                 key
             );
-            return Err(());
+            return false;
         }
-        if self.set_shared_data(key, Some(&update.blob), cas).is_err() {
-            log::error!("Failed to update range blob {} (CAS conflict)", key);
-            Err(())
+        if !stats.record_write(self.set_shared_data(key, Some(&update.blob), cas)) {
+            log::error!("failed to update range blob {}", key);
+            false
         } else {
+            stats.applied += add.len();
             log::info!(
                 "Range blob {} now holds {} entries ({} expired or removed)",
                 key,
                 update.count,
                 update.dropped
             );
-            Ok(())
+            true
         }
     }
 }
@@ -636,7 +781,7 @@ struct RangeUpdate {
     blob: Vec<u8>,
     count: usize,
     dropped: usize,
-    capped: bool,
+    capped: usize,
 }
 
 // Keep the original order in the vector. The indexes borrow normalized CIDRs
@@ -660,7 +805,7 @@ fn merge_range_records(
     }
     drop(removals);
     let dropped = existing.len() / record_size - records.len();
-    let mut capped = false;
+    let mut capped = 0;
     if !add.is_empty() {
         let capacity = if limit == 0 {
             records.len() + add.len()
@@ -681,7 +826,7 @@ fn merge_range_records(
                 records[index] = record.as_slice();
             } else if limit != 0 && records.len() >= limit {
                 // A later record may still refresh an existing ban at capacity
-                capped = true;
+                capped += 1;
             } else {
                 positions.insert(cidr, records.len());
                 records.push(record.as_slice());
@@ -697,7 +842,7 @@ fn merge_range_records(
 }
 
 impl CrowdSecPlugin {
-    fn save_ip_index(&self, ips: &BTreeSet<IpAddr>) -> bool {
+    fn save_ip_index(&self, ips: &BTreeSet<IpAddr>) -> Result<(), Status> {
         use std::fmt::Write;
 
         let mut index = String::new();
@@ -705,10 +850,9 @@ impl CrowdSecPlugin {
             let _ = writeln!(index, "{ip}");
         }
         self.set_shared_data(IP_INDEX_KEY, Some(index.as_bytes()), None)
-            .is_ok()
     }
 
-    fn apply_ip_updates(&self, updates: &mut [IPUpdate], now: u64) -> bool {
+    fn apply_ip_updates(&self, updates: &mut [IPUpdate], now: u64, stats: &mut SyncStats) -> bool {
         if !self.pending_startup && updates.is_empty() {
             return true;
         }
@@ -729,7 +873,7 @@ impl CrowdSecPlugin {
             }
         }
         // Index new keys first so a partial write can be reconciled on the next full pull
-        if ips.len() != initial_count && !self.save_ip_index(&ips) {
+        if ips.len() != initial_count && !stats.record_write(self.save_ip_index(&ips)) {
             return false;
         }
         let indexed_count = ips.len();
@@ -750,10 +894,14 @@ impl CrowdSecPlugin {
                 }
             }
             let value = (!bans.is_empty()).then_some(bans.as_slice());
-            if let Err(e) = self.set_shared_data(&key, value, cas) {
-                log::error!("failed to update IP decision for {}: {:?}", ip, e);
+            if !stats.record_write(self.set_shared_data(&key, value, cas)) {
+                log::error!("failed to update IP decision for {}", ip);
                 return false;
             }
+            stats.applied += group
+                .iter()
+                .filter(|update| update.ttl_ms.is_some())
+                .count();
         }
         if self.pending_startup && initial_count > 0 {
             let mut failed = false;
@@ -761,7 +909,7 @@ impl CrowdSecPlugin {
                 if updates.binary_search_by_key(ip, |op| op.ip).is_ok() {
                     return true;
                 }
-                if self.set_shared_data(&ip_key(ip), None, None).is_err() {
+                if !stats.record_write(self.set_shared_data(&ip_key(ip), None, None)) {
                     failed = true;
                 }
                 false
@@ -770,13 +918,18 @@ impl CrowdSecPlugin {
                 return false;
             }
         }
-        ips.len() == indexed_count || self.save_ip_index(&ips)
+        ips.len() == indexed_count || stats.record_write(self.save_ip_index(&ips))
     }
 
-    fn apply_sync_response(&mut self, num_headers: usize, body_size: usize) -> bool {
+    fn apply_sync_response(
+        &self,
+        num_headers: usize,
+        stats: &mut SyncStats,
+    ) -> Result<(), &'static str> {
+        let body_size = stats.bytes;
         if num_headers == 0 {
             log::error!("LAPI call failed without response headers; keeping cached decisions");
-            return false;
+            return Err("headers");
         }
         let status = self
             .get_http_call_response_header(":status")
@@ -784,19 +937,16 @@ impl CrowdSecPlugin {
             .parse::<u32>()
             .unwrap_or(503);
 
+        stats.status = status;
         if status != 200 {
             log::error!(
                 "LAPI decision endpoint returned unexpected status: {}",
                 status
             );
-            return false;
+            return Err("http");
         }
 
-        let max_body = self
-            .config
-            .as_ref()
-            .map(|c| (c.crowdsec.lapi.max_body_size_kb as usize).saturating_mul(1024))
-            .unwrap_or(MAX_LAPI_RESPONSE_BODY_SIZE);
+        let max_body = self.response_limit();
         if body_size > max_body {
             // The startup flag is only set on success, so this is retried on the next
             // tick rather than leaving the bouncer permanently without decisions
@@ -807,7 +957,7 @@ impl CrowdSecPlugin {
                 body_size,
                 max_body
             );
-            return false;
+            return Err("oversize");
         }
 
         let body = if body_size > 0 {
@@ -820,7 +970,7 @@ impl CrowdSecPlugin {
             Some(b) => b,
             None => {
                 log::error!("failed to get LAPI decisions response body");
-                return false;
+                return Err("body");
             }
         };
 
@@ -828,16 +978,15 @@ impl CrowdSecPlugin {
             Ok(r) => r,
             Err(e) => {
                 log::error!("failed to parse LAPI decisions response: {:?}", e);
-                return false;
+                return Err("json");
             }
         };
 
         drop(body);
         let mut new = resp.new.unwrap_or_default();
         let deleted = resp.deleted.unwrap_or_default();
-        let applied = new.ips.len() + new.v4.len() + new.v6.len();
-        let corrected = new.warnings.corrected + deleted.warnings.corrected;
-        let skipped = new.warnings.skipped + deleted.warnings.skipped;
+        let corrected = new.counts.corrected + deleted.counts.corrected;
+        let skipped = new.counts.skipped + deleted.counts.skipped;
         if corrected + skipped > 0 {
             log::warn!(
                 "Ip-scoped subnets in sync: treated {} from lists as ranges, skipped {} from other or missing origins",
@@ -847,15 +996,18 @@ impl CrowdSecPlugin {
 
         let now = now_millis(self);
         new.set_range_expiry(now);
+        stats.new = new.counts;
+        stats.deleted = deleted.counts;
         for (key, width, add, remove) in [
             (RANGES_V4_KEY, RANGE_V4_RECORD, new.v4, deleted.v4),
             (RANGES_V6_KEY, RANGE_V6_RECORD, new.v6, deleted.v6),
         ] {
-            if self
-                .update_range_blob(key, width, &add, &remove, now, self.pending_startup)
-                .is_err()
-            {
-                return false;
+            if !self.update_range_blob(key, width, &add, &remove, now, stats) {
+                return Err(if stats.capped > 0 {
+                    "cap"
+                } else {
+                    "range_write"
+                });
             }
         }
 
@@ -868,28 +1020,16 @@ impl CrowdSecPlugin {
             updates.extend(new.ips);
             updates
         };
-        if !self.apply_ip_updates(&mut ip_updates, now) {
-            return false;
+        if !self.apply_ip_updates(&mut ip_updates, now, stats) {
+            return Err("ip_write");
         }
-
         if self.pending_startup {
-            if self
-                .set_shared_data(STARTUP_DONE_KEY, Some(&[1u8][..]), None)
-                .is_err()
-            {
-                return false;
+            if !stats.record_write(self.set_shared_data(STARTUP_DONE_KEY, Some(&[1u8]), None)) {
+                return Err("startup");
             }
-            self.pending_startup = false;
             log::info!("Startup decision pull complete; other workers will sync incrementally");
         }
-
-        log::info!(
-            "Synced decisions: +{} new ({} applied), -{} deleted",
-            new.count,
-            applied,
-            deleted.count
-        );
-        true
+        Ok(())
     }
 }
 
@@ -898,13 +1038,7 @@ impl Context for CrowdSecPlugin {
         if self.pending_token != Some(token) {
             return;
         }
-        let (lease, _) = self.get_shared_data("crowdsec_sync_lock");
-        if lease.as_deref().and_then(parse_lock_timestamp) != Some(self.pending_since) {
-            self.pending_token = None;
-            return;
-        }
-        let success = self.apply_sync_response(headers, body);
-        self.finish_sync(success);
+        self.finish_sync(Ok((headers, body)));
         self.recheck_connections();
     }
 }
@@ -1093,7 +1227,7 @@ mod tests {
 
     #[test]
     fn only_list_origins_can_supply_subnets_under_ip() {
-        let mut warnings = ScopeWarnings::default();
+        let mut warnings = DecisionCounts::default();
         for (alias, network) in [
             ("192.0.2.99/24", "192.0.2.0/24"),
             ("2001:db8::1/32", "2001:db8::/32"),
@@ -1215,13 +1349,14 @@ mod tests {
         )
         .unwrap();
         let mut new = response.new.unwrap();
-        assert_eq!(new.count, 4);
+        assert_eq!((new.counts.ip4, new.counts.range6), (1, 1));
+        assert_eq!((new.counts.expired, new.counts.unsupported), (1, 1));
         assert_eq!(new.ips.len(), 1);
         assert_eq!(new.ips[0].ip.to_string(), "1.2.3.4");
         assert_eq!(new.ips[0].id, 23);
         assert_eq!(new.ips[0].scenario, "a/b");
         assert_eq!(new.ips[0].ttl_ms, Some(2000));
-        assert_eq!(new.warnings.corrected, 1);
+        assert_eq!(new.counts.corrected, 1);
         new.set_range_expiry(1000);
         assert_eq!(
             new.v6,
@@ -1231,7 +1366,7 @@ mod tests {
             )]
         );
         let deleted = response.deleted.unwrap();
-        assert_eq!(deleted.count, 2);
+        assert_eq!((deleted.counts.range4, deleted.counts.unsupported), (1, 1));
         assert!(deleted.ips.is_empty());
         assert_eq!(deleted.v4, [encode_range("10.0.0.0/8").unwrap().1]);
     }
@@ -1275,7 +1410,7 @@ mod tests {
             expires > now && !remove.iter().any(|key| key == cidr)
         });
         let dropped = before - records.len();
-        let mut capped = false;
+        let mut capped = 0;
         for record in add {
             let Some((_, key)) = split_expiry(record) else {
                 continue;
@@ -1286,7 +1421,7 @@ mod tests {
             {
                 records[pos] = record;
             } else if limit != 0 && records.len() >= limit {
-                capped = true;
+                capped += 1;
             } else {
                 records.push(record);
             }
@@ -1319,7 +1454,7 @@ mod tests {
                 [row(2, 80), row(3, 30), row(1, 50), row(4, 70)].concat()
             );
             assert_eq!(update.dropped, 2);
-            assert!(!update.capped);
+            assert_eq!(update.capped, 0);
             for adds in [&add[..], &[]] {
                 for deletes in [&remove[..], &[]] {
                     for limit in [0, 2, 3, MAX_RANGE_DECISIONS] {
@@ -1351,14 +1486,14 @@ mod tests {
             rows[0] = add[0].clone();
             rows[1] = add[2].clone();
             let update = merge_range_records(&existing, width, &add, &[], 10, MAX_RANGE_DECISIONS);
-            assert!(update.capped);
+            assert_eq!(update.capped, 1);
             assert_eq!(update.blob, rows.concat());
             let remove = [split_expiry(&rows[2]).unwrap().1.to_vec()];
             let update =
                 merge_range_records(&existing, width, &add, &remove, 10, MAX_RANGE_DECISIONS);
             rows.remove(2);
             rows.push(add[1].clone());
-            assert!(!update.capped);
+            assert_eq!(update.capped, 0);
             assert_eq!(update.blob, rows.concat());
         }
     }
@@ -1439,9 +1574,9 @@ mod tests {
             };
             let add: Vec<_> = (0..4097).map(|i| range_record(ipv6, i, 100)).collect();
             for (limit, count, capped) in [
-                (MAX_RANGE_DECISIONS, 4096, true),
-                (8192, 4097, false),
-                (0, 4097, false),
+                (MAX_RANGE_DECISIONS, 4096, 1),
+                (8192, 4097, 0),
+                (0, 4097, 0),
             ] {
                 let update = merge_range_records(&[], width, &add, &[], 1, limit);
                 assert_eq!(update.count, count);
@@ -1462,7 +1597,7 @@ mod tests {
             let add: Vec<_> = (0..3).map(|i| range_record(ipv6, i, 100)).collect();
             let update = merge_range_records(&[], width, &add, &[], 1, 2);
             assert_eq!(update.count, 2);
-            assert!(update.capped);
+            assert_eq!(update.capped, 1);
             assert_eq!(update.blob, add[..2].concat());
         }
     }
@@ -1482,7 +1617,7 @@ mod tests {
             let add = vec![range_record(ipv6, 3, 100)];
             let update = merge_range_records(&existing.concat(), width, &add, &remove, 10, 2);
             assert_eq!(update.dropped, 2);
-            assert!(!update.capped);
+            assert_eq!(update.capped, 0);
             assert_eq!(update.blob, [existing[2].clone(), add[0].clone()].concat());
         }
     }
@@ -1498,7 +1633,7 @@ mod tests {
             let existing = [range_record(ipv6, 0, 100), range_record(ipv6, 1, 100)];
             let add = vec![range_record(ipv6, 2, 200), range_record(ipv6, 0, 300)];
             let update = merge_range_records(&existing.concat(), width, &add, &[], 1, 2);
-            assert!(update.capped);
+            assert_eq!(update.capped, 1);
             assert_eq!(update.count, 2);
             assert_eq!(update.blob, [add[1].clone(), existing[1].clone()].concat());
         }
@@ -1515,7 +1650,7 @@ mod tests {
             let existing: Vec<_> = (0..3).map(|i| range_record(ipv6, i, 100)).collect();
             let add = vec![range_record(ipv6, 3, 100)];
             let update = merge_range_records(&existing.concat(), width, &add, &[], 1, 1);
-            assert!(update.capped);
+            assert_eq!(update.capped, 1);
             assert_eq!(update.count, 3);
             assert_eq!(update.blob, existing.concat());
         }
@@ -1549,6 +1684,38 @@ mod tests {
         assert_eq!(root.get_type(), Some(ContextType::HttpContext));
         root.network = true;
         assert_eq!(root.get_type(), Some(ContextType::StreamContext));
+    }
+
+    #[test]
+    fn partial_sync_excludes_expected_skips_but_includes_write_failures() {
+        let mut stats = SyncStats {
+            new: DecisionCounts {
+                unsupported: 1,
+                expired: 1,
+                default_ttl: 1,
+                ..DecisionCounts::default()
+            },
+            ..SyncStats::default()
+        };
+        assert!(stats.record_write(Ok(())));
+        assert!(!stats.partial());
+        assert!(!stats.record_write(Err(Status::CasMismatch)));
+        assert!(stats.partial());
+        assert!(!stats.record_write(Err(Status::InternalFailure)));
+        assert_eq!((stats.cas_conflicts, stats.write_errors), (1, 1));
+        assert!(SyncStats {
+            deleted: DecisionCounts {
+                invalid: 1,
+                ..DecisionCounts::default()
+            },
+            ..SyncStats::default()
+        }
+        .partial());
+        assert!(SyncStats {
+            capped: 1,
+            ..SyncStats::default()
+        }
+        .partial());
     }
 
     #[test]
