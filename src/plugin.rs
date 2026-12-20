@@ -4,6 +4,7 @@ use proxy_wasm::types::*;
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
 use std::rc::Rc;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
@@ -21,7 +22,18 @@ struct DecisionsResponse {
 }
 
 #[derive(Deserialize)]
+enum Origin {
+    #[serde(rename = "lists")]
+    Lists,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
 struct Decision {
+    #[serde(default)]
+    id: i64,
+    origin: Option<Origin>,
     #[serde(rename = "type")]
     decision_type: String,
     scope: String,
@@ -32,6 +44,118 @@ struct Decision {
     // address permanently.
     #[serde(default)]
     duration: String,
+}
+
+#[derive(Debug, PartialEq)]
+enum Target {
+    IP(IpAddr),
+    Range(bool, Vec<u8>),
+    ScopeMismatch,
+    Invalid,
+    Unsupported,
+}
+
+impl Decision {
+    fn classify(&self) -> Target {
+        let ip_scope = self.scope.eq_ignore_ascii_case("ip");
+        if !ip_scope && !self.scope.eq_ignore_ascii_case("range") {
+            return Target::Unsupported;
+        }
+
+        let (address, prefix) = match self.value.split_once('/') {
+            Some((address, prefix)) => {
+                if !prefix.bytes().all(|b| b.is_ascii_digit()) {
+                    return Target::Invalid;
+                }
+                let Ok(bits) = prefix.parse::<u8>() else {
+                    return Target::Invalid;
+                };
+                (address, Some(bits))
+            }
+            None => (self.value.as_str(), None),
+        };
+        let Ok(ip) = address.parse::<IpAddr>() else {
+            return Target::Invalid;
+        };
+        let width = if ip.is_ipv4() { 32 } else { 128 };
+        let bits = prefix.unwrap_or(width);
+        if bits == width {
+            return Target::IP(ip.to_canonical());
+        }
+        if bits > width {
+            return Target::Invalid;
+        }
+        // Only blocklists are known to ship whole networks under the Ip scope
+        if ip_scope && !matches!(self.origin, Some(Origin::Lists)) {
+            return Target::ScopeMismatch;
+        }
+        match encode_range(&self.value) {
+            Some((v6, cidr)) => Target::Range(v6, cidr),
+            None => Target::Invalid,
+        }
+    }
+
+    // LAPI IDs are positive. Keep distinct forms independent on streams without IDs
+    fn host_id(&self) -> i64 {
+        if self.id > 0 {
+            self.id
+        } else if self.scope.eq_ignore_ascii_case("range") {
+            -2
+        } else if self.value.contains('/') {
+            -1
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Default)]
+struct ScopeWarnings {
+    corrected: usize,
+    skipped: usize,
+}
+
+impl ScopeWarnings {
+    fn classify(&mut self, decision: &Decision) -> Target {
+        let target = decision.classify();
+        match target {
+            Target::Range(..) if decision.scope.eq_ignore_ascii_case("ip") => self.corrected += 1,
+            Target::ScopeMismatch => self.skipped += 1,
+            _ => {}
+        }
+        target
+    }
+}
+
+// Updates for this address are sorted by ID. Copy unaffected records once,
+// even when a blocklist refreshes multiple bans for the same host
+fn merge_ip_bans(
+    existing: &[u8],
+    updates: &[(IpAddr, &Decision, Option<u64>)],
+    now: u64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(existing.len() + 20 + updates[0].1.scenario.len());
+    for (until, id, scenario) in ip_bans(existing) {
+        if until > now
+            && updates
+                .binary_search_by_key(&id, |op| op.1.host_id())
+                .is_err()
+        {
+            append_ip_ban(&mut out, until, id, scenario);
+        }
+    }
+    for changes in updates.chunk_by(|a, b| a.1.host_id() == b.1.host_id()) {
+        let (_, decision, expiry) = changes[changes.len() - 1];
+        if let Some(until) = expiry {
+            append_ip_ban(
+                &mut out,
+                until,
+                decision.host_id(),
+                decision.scenario.as_bytes(),
+            );
+        }
+    }
+    out
 }
 
 /// Hard cap on the LAPI decisions-stream response body read per sync tick.
@@ -50,11 +174,11 @@ const MAX_RANGE_DECISIONS: usize = 4096;
 /// independently believes it is the first and pulls the entire decision set, so an
 /// 8-worker proxy does eight full syncs on every start. Only set once the sync actually
 /// succeeds, so a failed pull is retried instead of leaving the bouncer empty.
-const STARTUP_DONE_KEY: &str = "crowdsec_startup_done";
+const STARTUP_DONE_KEY: &str = "crowdsec_startup_done_ip3";
 
 // Exact-IP keys are otherwise not enumerable through the Proxy-Wasm ABI. Keeping
 // an index lets a recovery snapshot remove bans whose deletion delta was lost.
-const IP_INDEX_KEY: &str = "crowdsec_ip_index_v1";
+const IP_INDEX_KEY: &str = "crowdsec_ip_index_v2";
 
 /// Applied when a decision's duration is missing or unparseable. Dropping the decision
 /// would fail open, and treating it as permanent is the bug this replaces, so bound it.
@@ -464,6 +588,81 @@ fn merge_range_records(
 }
 
 impl CrowdSecPlugin {
+    fn save_ip_index(&self, ips: &BTreeSet<IpAddr>) -> bool {
+        use std::fmt::Write;
+
+        let mut index = String::new();
+        for ip in ips {
+            let _ = writeln!(index, "{ip}");
+        }
+        self.set_shared_data(IP_INDEX_KEY, Some(index.as_bytes()), None)
+            .is_ok()
+    }
+
+    fn apply_ip_updates(&self, updates: &mut [(IpAddr, &Decision, Option<u64>)], now: u64) -> bool {
+        if !self.pending_startup && updates.is_empty() {
+            return true;
+        }
+
+        // Stable grouping preserves deletion-before-addition and the last refresh for each ID
+        updates.sort_by_key(|op| (op.0, op.1.host_id()));
+        let (data, _) = self.get_shared_data(IP_INDEX_KEY);
+        let mut ips: BTreeSet<IpAddr> =
+            String::from_utf8_lossy(data.as_deref().unwrap_or_default())
+                .lines()
+                .filter_map(|line| line.parse().ok())
+                .collect();
+        let initial_count = ips.len();
+        for &(ip, _, expiry) in updates.iter() {
+            if expiry.is_some() {
+                ips.insert(ip);
+            }
+        }
+        // Index new keys first so a partial write can be reconciled on the next full pull
+        if ips.len() != initial_count && !self.save_ip_index(&ips) {
+            return false;
+        }
+        let indexed_count = ips.len();
+        for group in updates.chunk_by(|a, b| a.0 == b.0) {
+            let ip = group[0].0;
+            let key = ip_key(ip);
+            // A full snapshot replaces every ID, even when the host is still present
+            let (existing, cas) = if self.pending_startup {
+                (None, None)
+            } else {
+                self.get_shared_data(&key)
+            };
+            let bans = merge_ip_bans(existing.as_deref().unwrap_or_default(), group, now);
+            if bans.is_empty() {
+                ips.remove(&ip);
+                if existing.is_none() {
+                    continue;
+                }
+            }
+            let value = (!bans.is_empty()).then_some(bans.as_slice());
+            if let Err(e) = self.set_shared_data(&key, value, cas) {
+                log::error!("failed to update IP decision for {}: {:?}", ip, e);
+                return false;
+            }
+        }
+        if self.pending_startup && initial_count > 0 {
+            let mut failed = false;
+            ips.retain(|ip| {
+                if updates.binary_search_by_key(ip, |op| op.0).is_ok() {
+                    return true;
+                }
+                if self.set_shared_data(&ip_key(ip), None, None).is_err() {
+                    failed = true;
+                }
+                false
+            });
+            if failed {
+                return false;
+            }
+        }
+        ips.len() == indexed_count || self.save_ip_index(&ips)
+    }
+
     fn apply_sync_response(&mut self, num_headers: usize, body_size: usize) -> bool {
         if num_headers == 0 {
             log::error!("LAPI call failed without response headers; keeping cached decisions");
@@ -525,29 +724,7 @@ impl CrowdSecPlugin {
 
         let new = resp.new.unwrap_or_default();
         let deleted = resp.deleted.unwrap_or_default();
-        let index_needed = self.pending_startup
-            || new
-                .iter()
-                .chain(&deleted)
-                .any(|d| d.scope.eq_ignore_ascii_case("ip"));
-        let old_ips: BTreeSet<String> = if index_needed {
-            let (data, _) = self.get_shared_data(IP_INDEX_KEY);
-            data.map(|data| {
-                String::from_utf8_lossy(&data)
-                    .lines()
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default()
-        } else {
-            BTreeSet::new()
-        };
-        let mut current_ips = if self.pending_startup {
-            BTreeSet::new()
-        } else {
-            old_ips.clone()
-        };
-
+        let mut ip_updates = Vec::new();
         let now = self
             .get_current_time()
             .duration_since(UNIX_EPOCH)
@@ -560,30 +737,22 @@ impl CrowdSecPlugin {
         let mut v6_remove = Vec::new();
         let mut applied = 0;
 
-        // Apply removals first so a replacement ban for the same IP wins this batch.
+        let mut warnings = ScopeWarnings::default();
+
+        // A replacement in the same delta must survive deletion of the old ban
         for d in &deleted {
-            match d.scope.to_lowercase().as_str() {
-                "ip" => {
-                    let ip = match normalize_ip(&d.value) {
-                        Some(ip) => ip,
-                        None => {
-                            log::warn!("Skipping invalid decision IP {}", d.value);
-                            continue;
-                        }
-                    };
-                    let key = format!("{}{}", IP_DECISION_PREFIX, ip);
-                    current_ips.remove(&ip);
-                    if self.set_shared_data(&key, None, None).is_err() {
-                        log::error!("failed to remove LAPI decision");
-                        return false;
+            if !d.decision_type.eq_ignore_ascii_case("ban") {
+                continue;
+            }
+            match warnings.classify(d) {
+                Target::IP(ip) => {
+                    if !self.pending_startup {
+                        ip_updates.push((ip, d, None));
                     }
                 }
-                "range" => match encode_range(&d.value) {
-                    Some((true, cidr)) => v6_remove.push(cidr),
-                    Some((false, cidr)) => v4_remove.push(cidr),
-                    None => {}
-                },
-                _ => {}
+                Target::Range(true, cidr) => v6_remove.push(cidr),
+                Target::Range(false, cidr) => v4_remove.push(cidr),
+                Target::Invalid | Target::Unsupported | Target::ScopeMismatch => {}
             }
         }
 
@@ -617,43 +786,35 @@ impl CrowdSecPlugin {
             };
             let expires_at = now.saturating_add(ttl_ms as u64);
 
-            match d.scope.to_lowercase().as_str() {
-                "ip" => {
-                    let ip = match normalize_ip(&d.value) {
-                        Some(ip) => ip,
-                        None => {
-                            log::warn!("Skipping invalid decision IP {}", d.value);
-                            continue;
-                        }
-                    };
-                    let key = format!("{}{}", IP_DECISION_PREFIX, ip);
-                    let reason = format!("{}_{}", d.decision_type, d.scenario);
-                    let value = with_expiry(expires_at, reason.as_bytes());
-                    if self.set_shared_data(&key, Some(&value), None).is_err() {
-                        log::error!("failed to store LAPI decision");
-                        return false;
-                    }
-                    current_ips.insert(ip);
+            match warnings.classify(d) {
+                Target::IP(ip) => {
+                    ip_updates.push((ip, d, Some(expires_at)));
                     applied += 1;
                 }
-                "range" => match encode_range(&d.value) {
-                    Some((is_v6, cidr)) => {
-                        let record = with_expiry(expires_at, &cidr);
-                        if is_v6 {
-                            v6_add.push(record);
-                        } else {
-                            v4_add.push(record);
-                        }
-                        applied += 1;
+                Target::Range(is_v6, cidr) => {
+                    let record = with_expiry(expires_at, &cidr);
+                    if is_v6 {
+                        v6_add.push(record);
+                    } else {
+                        v4_add.push(record);
                     }
-                    None => log::warn!("Skipping unparseable range decision: {}", d.value),
-                },
-                other => log::info!(
+                    applied += 1;
+                }
+                Target::ScopeMismatch => {}
+                Target::Invalid => log::warn!("Skipping invalid IP or range decision: {}", d.value),
+                Target::Unsupported => log::info!(
                     "Ignoring decision with unsupported scope {} for {}",
-                    other,
+                    d.scope,
                     d.value
                 ),
             }
+        }
+
+        if warnings.corrected + warnings.skipped > 0 {
+            log::warn!(
+                "Ip-scoped subnets in sync: treated {} from lists as ranges, skipped {} from other or missing origins",
+                warnings.corrected, warnings.skipped
+            );
         }
 
         if self
@@ -680,24 +841,8 @@ impl CrowdSecPlugin {
             return false;
         }
 
-        if self.pending_startup {
-            for ip in old_ips.difference(&current_ips) {
-                if self
-                    .set_shared_data(&format!("{}{}", IP_DECISION_PREFIX, ip), None, None)
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-        }
-        if index_needed {
-            let index = current_ips.into_iter().collect::<Vec<_>>().join("\n");
-            if self
-                .set_shared_data(IP_INDEX_KEY, Some(index.as_bytes()), None)
-                .is_err()
-            {
-                return false;
-            }
+        if !self.apply_ip_updates(&mut ip_updates, now) {
+            return false;
         }
 
         if self.pending_startup {
@@ -887,6 +1032,118 @@ mod tests {
     use super::*;
     use std::hint::black_box;
     use std::time::Instant;
+
+    fn ban(scope: &str, value: &str) -> Decision {
+        Decision {
+            id: 0,
+            origin: None,
+            scope: scope.to_string(),
+            value: value.to_string(),
+            scenario: "test".to_string(),
+            decision_type: "ban".to_string(),
+            duration: "1h".to_string(),
+        }
+    }
+
+    #[test]
+    fn host_prefixes_share_the_canonical_exact_key() {
+        for (host, cidr) in [
+            ("192.0.2.99", "192.0.2.99/32"),
+            ("192.0.2.99", "::ffff:192.0.2.99/128"),
+            ("2001:db8::1", "2001:0DB8:0:0:0:0:0:1/128"),
+        ] {
+            for scope in ["iP", "Range"] {
+                let Target::IP(ip) = ban(scope, cidr).classify() else {
+                    panic!("expected an exact match for {cidr}");
+                };
+                assert_eq!(ip_key(ip), format!("ip3:{host}"));
+                assert_eq!(ban("Ip", host).classify(), Target::IP(ip));
+            }
+        }
+    }
+
+    #[test]
+    fn only_list_origins_can_supply_subnets_under_ip() {
+        let mut warnings = ScopeWarnings::default();
+        for (alias, network) in [
+            ("192.0.2.99/24", "192.0.2.0/24"),
+            ("2001:db8::1/32", "2001:db8::/32"),
+            ("10.0.0.1/0", "0.0.0.0/0"),
+            ("::1/0", "::/0"),
+        ] {
+            let expected = warnings.classify(&ban("Range", network));
+            assert!(matches!(expected, Target::Range(..)));
+            let mut decision = ban("iP", alias);
+            assert_eq!(warnings.classify(&decision), Target::ScopeMismatch);
+            decision.origin = Some(Origin::Other);
+            assert_eq!(warnings.classify(&decision), Target::ScopeMismatch);
+            decision.origin = Some(Origin::Lists);
+            assert_eq!(warnings.classify(&decision), expected);
+        }
+        assert_eq!(warnings.corrected, 4);
+        assert_eq!(warnings.skipped, 8);
+    }
+
+    #[test]
+    fn invalid_cidrs_never_become_host_bans() {
+        for value in [
+            "192.0.2.1/33",
+            "::/129",
+            "bad/24",
+            "192.0.2.1/",
+            "::/+0",
+            "::1/2/3",
+            "1.2.3.4::/0",
+            "bad",
+            "192.0.2.1/+32",
+            "::/256",
+        ] {
+            let mut decision = ban("ip", value);
+            decision.origin = Some(Origin::Lists);
+            assert_eq!(decision.classify(), Target::Invalid, "{value}");
+        }
+        assert_eq!(ban("Country", "10.0.0.0/8").classify(), Target::Unsupported);
+    }
+
+    #[test]
+    fn host_aliases_without_ids_can_be_deleted_independently() {
+        let bare = ban("Ip", "192.0.2.1");
+        let host = ban("Ip", "192.0.2.1/32");
+        let range = ban("Range", "192.0.2.1/32");
+        let ip = bare.value.parse().unwrap();
+        let data = merge_ip_bans(
+            &[],
+            &[
+                (ip, &range, Some(30)),
+                (ip, &host, Some(20)),
+                (ip, &bare, Some(10)),
+            ],
+            0,
+        );
+        let data = merge_ip_bans(&data, &[(ip, &host, None)], 1);
+        assert_eq!(
+            ip_bans(&data).map(|ban| ban.0).collect::<Vec<_>>(),
+            [30, 10]
+        );
+        assert!(merge_ip_bans(&data, &[(ip, &range, None)], 10).is_empty());
+    }
+
+    #[test]
+    fn exact_bans_refresh_and_expire_by_decision_id() {
+        let mut first = ban("Ip", "2001:db8::1/128");
+        first.id = 1;
+        let mut second = ban("Ip", "2001:db8::1/128");
+        second.id = 2;
+        let ip = "2001:db8::1".parse().unwrap();
+        let data = merge_ip_bans(&[], &[(ip, &first, Some(10)), (ip, &second, Some(20))], 0);
+        let data = merge_ip_bans(&data, &[(ip, &first, None), (ip, &first, Some(30))], 1);
+        assert_eq!(ip_bans(&data).count(), 2);
+        let data = merge_ip_bans(&data, &[(ip, &second, None)], 2);
+        assert_eq!(ip_bans(&data).collect::<Vec<_>>(), [(30, 1, &b"test"[..])]);
+        for len in 0..data.len() {
+            assert!(ip_bans(&data[..len]).next().is_none());
+        }
+    }
 
     fn subnet_record(width: usize, id: usize, expiry: u64) -> Vec<u8> {
         let text = if width == RANGE_V4_RECORD {

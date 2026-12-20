@@ -9,13 +9,13 @@ const module = new WebAssembly.Module(readFileSync(new URL(
     "../target/wasm32-wasip1/release/crowdsec_wasm_bouncer.wasm", import.meta.url
 )));
 
-function filter() {
+function filter(maxRanges = 4096) {
     const shared = new Map();
     const config = JSON.stringify({ crowdsec: {
-        lapi: { enabled: true, cluster: "lapi", sync_freq: 1, key: "test" },
+        lapi: { enabled: true, cluster: "lapi", sync_freq: 1, key: "test", max_range_decisions: maxRanges },
         appsec: { enabled: false, cluster: "appsec", key: "test" },
     } });
-    let wasm, body, source, status;
+    let wasm, body, source, status, lapiStatus;
     let now = 1_700_000_000_000;
     let token = 0;
     let context = 1;
@@ -44,7 +44,7 @@ function filter() {
         },
         proxy_get_header_map_value(type, key, size, ptr, len) {
             const headers = { ":path": "/", ":method": "GET", ":authority": "test" };
-            return send(type === 6 ? "200" : headers[read(key, size)], ptr, len);
+            return send(type === 6 ? String(lapiStatus) : headers[read(key, size)], ptr, len);
         },
         proxy_get_current_time_nanoseconds(ptr) {
             memory().writeBigUInt64LE(BigInt(now) * 1_000_000n, ptr);
@@ -92,7 +92,8 @@ function filter() {
 
     return {
         advance(ms) { now += ms; },
-        sync(add, deleted = []) {
+        sync(add, deleted = [], responseStatus = 200) {
+            lapiStatus = responseStatus;
             now += 1000;
             body = Buffer.from(JSON.stringify({ new: add, deleted }));
             const previous = token;
@@ -107,7 +108,7 @@ function filter() {
             const action = wasm.proxy_on_request_headers(context, 3, 1);
             wasm.proxy_on_delete(context);
             assert.equal(status, expected, ip);
-            assert.equal(action, expected === 403 ? 1 : 0);
+            assert.equal(action, expected === 200 ? 0 : 1);
         },
     };
 }
@@ -121,6 +122,59 @@ for (const [family, parent, child, ip, sibling, outside] of [
     ["IPv4", "10.0.0.0/8", "10.1.0.0/16", "10.1.2.3", "10.1.2.4", "10.2.0.1"],
     ["IPv6", "2001:db8::/32", "2001:db8:1::/48", "2001:db8:1::1", "2001:db8:1::2", "2001:db8:2::1"],
 ]) {
+    const suffix = family === "IPv4" ? "/32" : "/128";
+
+    test(family + " recovery drops missing hosts and replaces IDs on retained hosts", () => {
+        const vm = filter();
+        const bare = { ...ban(ip), id: 11 };
+        const prefix = { ...ban(ip + suffix), scope: "Ip", id: 12 };
+        const other = { ...ban(sibling + suffix), id: 13 };
+        vm.sync([bare, prefix]);
+        vm.sync([other], [bare]);
+        vm.check(ip, 403);
+        vm.check(sibling, 403);
+        vm.sync([bare]);
+        vm.sync([], [], 503);
+        vm.check(ip, 403);
+        vm.check(outside, 503);
+        vm.sync([prefix]);
+        vm.check(sibling, 200);
+        vm.check(ip, 403);
+        vm.sync([], [prefix]);
+        vm.check(ip, 200);
+    });
+
+    test(family + " only list subnets under Ip consume range slots", () => {
+        const vm = filter(1);
+        const subnet = { ...ban(child), scope: "Ip", origin: "lists" };
+        const host = { ...ban(ip + suffix), scope: "Ip", id: 14 };
+        vm.sync([host, { ...subnet, origin: "cscli" }, { ...subnet, origin: undefined }]);
+        vm.check(ip, 403);
+        vm.check(sibling, 200);
+        vm.sync([subnet, ban(outside + suffix)]);
+        vm.check(sibling, 403);
+        vm.check(outside, 403);
+        vm.sync([], [{ ...subnet, origin: "cscli" }]);
+        vm.check(sibling, 403);
+        vm.sync([], [subnet, ban(outside + suffix)]);
+        vm.check(sibling, 200);
+        vm.check(outside, 200);
+        vm.check(ip, 403);
+    });
+
+    test(family + " host prefix refresh survives a same-batch deletion and falls back on expiry", () => {
+        const vm = filter();
+        const host = { ...ban(ip + suffix, "2s"), scope: "Ip", id: 15 };
+        vm.sync([host]);
+        vm.sync([host], [host]);
+        vm.sync([], [{ ...host, type: "captcha" }]);
+        vm.check(ip, 403);
+        vm.sync([ban(child)]);
+        vm.check(ip, 403);
+        vm.sync([], [ban(child)]);
+        vm.check(ip, 200);
+    });
+
     test(family + " covering bans expire before more specific bans", () => {
         const vm = filter();
         vm.sync([ban(parent, "1s"), ban(child, "2s"), ban(ip, "3s")]);
@@ -161,3 +215,14 @@ for (const [family, parent, child, ip, sibling, outside] of [
         vm.check(ip, 200);
     });
 }
+
+test("IPv4-mapped host prefixes match native IPv4 across updates", () => {
+    const vm = filter();
+    const host = { ...ban("::ffff:192.0.2.9/128"), scope: "Ip", id: 16 };
+    vm.sync([host]);
+    vm.check("192.0.2.9", 403);
+    vm.check("::ffff:192.0.2.9", 403);
+    vm.check("192.0.2.10", 200);
+    vm.sync([], [{ ...host, value: "192.0.2.9/32" }]);
+    vm.check("192.0.2.9", 200);
+});

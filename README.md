@@ -122,6 +122,20 @@ records free capacity. Lowering the limit does not evict valid cached bans, thou
 a full snapshot above the new limit will fail. Range matching scans the stored
 ranges, so raising or disabling the cap increases memory use and lookup cost.
 
+Bare addresses, IPv4 `/32` and IPv6 `/128` use the exact-IP lookup under
+either scope. They do not consume range slots. Decisions for the same host
+are tracked by LAPI decision ID, so removing one leaves other active bans
+in place. A recovery snapshot replaces the full set of IDs for each host.
+If no host ban is active, the filter checks covering subnets. These rules
+apply to both HTTP requests and network connections.
+
+Some blocklists send subnets with scope `Ip`. When the LAPI origin is
+`lists`, the filter honors the prefix on both addition and deletion.
+For example, `192.0.2.9/24` covers the whole `192.0.2.0/24` network.
+For other or missing origins, the filter skips these mismatched subnets.
+A warning summarizes both counts once per sync. Use `Range` for intentional
+subnet bans from any origin. Invalid addresses and prefixes are skipped.
+
 ## Project Structure
 
 - `lib.rs` - Main entry point and exports

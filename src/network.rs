@@ -10,8 +10,8 @@ use std::time::UNIX_EPOCH;
 use crate::config::LAPIConfig;
 
 pub(crate) const NETWORK_ROOT_ID: &str = "crowdsec-network";
-pub(crate) const HEALTH_KEY: &str = "crowdsec_sync_healthy_v1";
-pub(crate) const GENERATION_KEY: &str = "crowdsec_sync_generation_v1";
+pub(crate) const HEALTH_KEY: &str = "crowdsec_sync_healthy_v2";
+pub(crate) const GENERATION_KEY: &str = "crowdsec_sync_generation_v2";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ContextKind {
@@ -38,12 +38,7 @@ pub(crate) fn normalize_ip(address: &str) -> Option<String> {
     strip_port(address)
         .parse::<IpAddr>()
         .ok()
-        .map(|ip| match ip {
-            IpAddr::V6(v6) => v6
-                .to_ipv4_mapped()
-                .map_or_else(|| v6.to_string(), |v4| v4.to_string()),
-            IpAddr::V4(v4) => v4.to_string(),
-        })
+        .map(|ip| ip.to_canonical().to_string())
 }
 
 pub(crate) fn now_millis<C: Context + ?Sized>(context: &C) -> u64 {
@@ -56,12 +51,10 @@ pub(crate) fn now_millis<C: Context + ?Sized>(context: &C) -> u64 {
 
 pub(crate) fn cached_ban<C: Context + ?Sized>(context: &C, ip: &str) -> Option<String> {
     let now = now_millis(context);
-    let (data, _) = context.get_shared_data(&format!("{}{}", IP_DECISION_PREFIX, ip));
+    let (data, _) = context.get_shared_data(&ip_key(ip));
     if let Some(data) = data {
-        if let Some((until, reason)) = split_expiry(&data) {
-            if until > now {
-                return Some(String::from_utf8_lossy(reason).into_owned());
-            }
+        if let Some((_, _, scenario)) = ip_bans(&data).find(|(expiry, _, _)| *expiry > now) {
+            return Some(format!("ban_{}", String::from_utf8_lossy(scenario)));
         }
     }
     if let Some(ip) = parse_ipv4(ip) {
@@ -182,21 +175,38 @@ impl Drop for CrowdSecNetworkContext {
     }
 }
 
-/// Shared-data keys holding the packed CIDR blobs synced from LAPI `Range` decisions.
-/// Records are fixed-width and big-endian: an expiry, then a (base, mask) pair. Fixed
-/// widths keep the per-request match a tight masking loop with no string parsing on the
-/// hot path.
-///
-/// The `_v2` suffix is deliberate. Shared data outlives any single WASM VM and every
-/// worker thread runs its own instance, so during a rolling update a new-format reader
-/// can meet an old-format blob. Reading 8-byte records as 16-byte ones would silently
-/// block the wrong addresses; a new key means stale blobs are ignored and rebuilt.
-pub(crate) const RANGES_V4_KEY: &str = "crowdsec_ranges_v4_2";
-pub(crate) const RANGES_V6_KEY: &str = "crowdsec_ranges_v6_2";
+/// Range blobs contain fixed-width, big-endian expiry, base and mask records.
+/// Version the keys with the exact-IP format so a rolling upgrade cannot
+/// inherit /32 or /128 records that the new deletion path would never remove
+pub(crate) const RANGES_V4_KEY: &str = "crowdsec_ranges_v4_3";
+pub(crate) const RANGES_V6_KEY: &str = "crowdsec_ranges_v6_3";
 
-/// Key prefix for exact-IP decisions. Versioned for the same reason as the range keys:
-/// the stored value gained an expiry prefix.
-pub(crate) const IP_DECISION_PREFIX: &str = "ip2:";
+// A single canonical key holds all bans for this host, including /32 and /128
+pub(crate) fn ip_key(ip: impl std::fmt::Display) -> String {
+    format!("ip3:{ip}")
+}
+
+// Each record has a big-endian expiry, decision ID and length-prefixed scenario
+pub(crate) fn ip_bans(mut data: &[u8]) -> impl Iterator<Item = (u64, i64, &[u8])> {
+    std::iter::from_fn(move || {
+        data.split_first_chunk::<20>().and_then(|(header, rest)| {
+            let expiry = u64::from_be_bytes(header[..8].try_into().unwrap());
+            let id = i64::from_be_bytes(header[8..16].try_into().unwrap());
+            let len = u32::from_be_bytes(header[16..].try_into().unwrap());
+            rest.split_at_checked(len as usize).map(|(scenario, next)| {
+                data = next;
+                (expiry, id, scenario)
+            })
+        })
+    })
+}
+
+pub(crate) fn append_ip_ban(out: &mut Vec<u8>, until: u64, id: i64, scenario: &[u8]) {
+    out.extend_from_slice(&until.to_be_bytes());
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&(scenario.len() as u32).to_be_bytes());
+    out.extend_from_slice(scenario);
+}
 
 /// Every stored decision starts with its expiry as big-endian epoch millis
 pub(crate) const EXPIRY_LEN: usize = 8;
@@ -319,7 +329,7 @@ pub(crate) fn parse_ipv6(s: &str) -> Option<u128> {
 }
 
 pub(crate) fn is_valid_ip(s: &str) -> bool {
-    parse_ipv4(s).is_some() || parse_ipv6(s).is_some()
+    s.parse::<IpAddr>().is_ok()
 }
 
 /// Return true if `ip` falls within `cidr`. Supports IPv4 and IPv6 CIDR notation, and a
@@ -579,17 +589,20 @@ mod tests {
 
     #[test]
     fn cached_bans_survive_failed_sync_but_honor_expiration() {
+        let mut active = Vec::new();
+        append_ip_ban(&mut active, 999, 1, b"expired");
+        append_ip_ban(&mut active, 2000, 2, b"active");
+        let mut expired = Vec::new();
+        append_ip_ban(&mut expired, 999, 3, b"old");
         let mut cache = Cache(HashMap::from([
             (HEALTH_KEY.to_string(), vec![0]),
-            (
-                format!("{}192.0.2.8", IP_DECISION_PREFIX),
-                with_expiry(2000, b"ban"),
-            ),
-            (
-                format!("{}192.0.2.9", IP_DECISION_PREFIX),
-                with_expiry(999, b"old"),
-            ),
+            (ip_key("192.0.2.8"), active),
+            (ip_key("192.0.2.9"), expired),
         ]));
+        assert_eq!(
+            cached_ban(&cache, "192.0.2.8").as_deref(),
+            Some("ban_active")
+        );
         for fail_open in [false, true] {
             assert_eq!(
                 lapi_admission(&cache, &config(true, fail_open), "192.0.2.8"),
