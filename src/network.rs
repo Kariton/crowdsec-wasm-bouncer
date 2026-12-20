@@ -2,7 +2,7 @@ use proxy_wasm::traits::*;
 use proxy_wasm::types::*;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::rc::Rc;
 use std::time::UNIX_EPOCH;
@@ -49,7 +49,85 @@ pub(crate) fn now_millis<C: Context + ?Sized>(context: &C) -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn cached_ban<C: Context + ?Sized>(context: &C, ip: &str) -> Option<String> {
+pub(crate) type SharedRanges = Rc<RefCell<RangeCache>>;
+
+// The SDK returns the bytes and CAS together. Store only record offsets on
+// the worker and always use the current snapshot for expiry and log output
+#[derive(Default)]
+pub(crate) struct RangeCache {
+    v4: PrefixIndex<4>,
+    v6: PrefixIndex<16>,
+}
+
+#[derive(Default)]
+struct PrefixIndex<const N: usize> {
+    version: Option<(u32, usize)>,
+    groups: BTreeMap<[u8; N], Vec<usize>>,
+}
+
+impl<const N: usize> PrefixIndex<N> {
+    fn lookup(&mut self, ip: [u8; N], blob: &[u8], cas: u32, now: u64) -> Option<usize> {
+        let width = EXPIRY_LEN + 2 * N;
+        let version = (cas, blob.len());
+        let base = |offset: usize| &blob[offset + EXPIRY_LEN..offset + EXPIRY_LEN + N];
+        if self.version != Some(version) {
+            self.groups.clear();
+            for (i, record) in blob.chunks_exact(width).enumerate() {
+                let mut mask = [0; N];
+                mask.copy_from_slice(&record[EXPIRY_LEN + N..]);
+                self.groups.entry(mask).or_default().push(i * width);
+            }
+            for offsets in self.groups.values_mut() {
+                offsets.sort_unstable_by_key(|&offset| base(offset));
+            }
+            self.version = Some(version);
+        }
+
+        // Match the first live record in wire order, even for nested networks
+        let mut first = None;
+        for (mask, offsets) in &self.groups {
+            let mut network = ip;
+            for (byte, bits) in network.iter_mut().zip(mask) {
+                *byte &= bits;
+            }
+            let start = offsets.partition_point(|&offset| base(offset) < network.as_slice());
+            for &offset in &offsets[start..] {
+                if base(offset) != network {
+                    break;
+                }
+                if split_expiry(&blob[offset..]).is_some_and(|(expiry, _)| expiry > now) {
+                    first = Some(first.map_or(offset, |prev: usize| prev.min(offset)));
+                }
+            }
+        }
+        first
+    }
+
+    fn matching_records<'a>(
+        &mut self,
+        ip: [u8; N],
+        blob: &'a [u8],
+        cas: Option<u32>,
+        now: u64,
+    ) -> &'a [u8] {
+        let width = EXPIRY_LEN + 2 * N;
+        // A missing version cannot validate a cached index. Tiny lists scan cheaply
+        let Some(version) = cas.filter(|_| blob.len() >= 64 * width) else {
+            *self = Self::default();
+            return blob;
+        };
+        match self.lookup(ip, blob, version, now) {
+            Some(offset) => &blob[offset..offset + width],
+            None => &[],
+        }
+    }
+}
+
+pub(crate) fn cached_ban<C: Context + ?Sized>(
+    context: &C,
+    ip: &str,
+    ranges: &RefCell<RangeCache>,
+) -> Option<String> {
     let now = now_millis(context);
     let (data, _) = context.get_shared_data(&ip_key(ip));
     if let Some(data) = data {
@@ -58,12 +136,22 @@ pub(crate) fn cached_ban<C: Context + ?Sized>(context: &C, ip: &str) -> Option<S
         }
     }
     if let Some(ip) = parse_ipv4(ip) {
-        let (data, _) = context.get_shared_data(RANGES_V4_KEY);
-        return data.and_then(|blob| match_v4_range(ip, &blob, now));
+        let (blob, cas) = context.get_shared_data(RANGES_V4_KEY);
+        let blob = blob.unwrap_or_default();
+        let records = ranges
+            .borrow_mut()
+            .v4
+            .matching_records(ip.to_be_bytes(), &blob, cas, now);
+        return match_v4_range(ip, records, now);
     }
     if let Some(ip) = parse_ipv6(ip) {
-        let (data, _) = context.get_shared_data(RANGES_V6_KEY);
-        return data.and_then(|blob| match_v6_range(ip, &blob, now));
+        let (blob, cas) = context.get_shared_data(RANGES_V6_KEY);
+        let blob = blob.unwrap_or_default();
+        let records = ranges
+            .borrow_mut()
+            .v6
+            .matching_records(ip.to_be_bytes(), &blob, cas, now);
+        return match_v6_range(ip, records, now);
     }
     None
 }
@@ -89,6 +177,7 @@ pub(crate) fn lapi_admission<C: Context + ?Sized>(
     context: &C,
     config: &LAPIConfig,
     ip: &str,
+    ranges: &RefCell<RangeCache>,
 ) -> Admission {
     if !config.enabled {
         return Admission::Allow;
@@ -98,7 +187,7 @@ pub(crate) fn lapi_admission<C: Context + ?Sized>(
         config,
         normalize_ip(ip).is_some(),
         health.as_deref() == Some(&[1]),
-        cached_ban(context, ip).is_some(),
+        cached_ban(context, ip, ranges).is_some(),
     )
 }
 
@@ -106,15 +195,22 @@ pub struct CrowdSecNetworkContext {
     config: LAPIConfig,
     context_id: u32,
     registry: Registry,
+    ranges: SharedRanges,
     ip: String,
 }
 
 impl CrowdSecNetworkContext {
-    pub(crate) fn new(config: LAPIConfig, context_id: u32, registry: Registry) -> Self {
+    pub(crate) fn new(
+        config: LAPIConfig,
+        context_id: u32,
+        registry: Registry,
+        ranges: SharedRanges,
+    ) -> Self {
         Self {
             config,
             context_id,
             registry,
+            ranges,
             ip: String::new(),
         }
     }
@@ -126,7 +222,7 @@ impl CrowdSecNetworkContext {
     }
 
     fn check_existing(&self) -> Action {
-        if self.config.enabled && cached_ban(self, &self.ip).is_some() {
+        if self.config.enabled && cached_ban(self, &self.ip, &self.ranges).is_some() {
             self.close()
         } else {
             Action::Continue
@@ -143,7 +239,7 @@ impl StreamContext for CrowdSecNetworkContext {
             .and_then(|value| String::from_utf8(value).ok())
             .and_then(|address| normalize_ip(&address))
             .unwrap_or_default();
-        match lapi_admission(self, &self.config, &self.ip) {
+        match lapi_admission(self, &self.config, &self.ip, &self.ranges) {
             Admission::Allow => {
                 if self.config.enabled {
                     self.registry.borrow_mut().insert(
@@ -589,6 +685,7 @@ mod tests {
 
     #[test]
     fn cached_bans_survive_failed_sync_but_honor_expiration() {
+        let ranges = RefCell::default();
         let mut active = Vec::new();
         append_ip_ban(&mut active, 999, 1, b"expired");
         append_ip_ban(&mut active, 2000, 2, b"active");
@@ -600,32 +697,129 @@ mod tests {
             (ip_key("192.0.2.9"), expired),
         ]));
         assert_eq!(
-            cached_ban(&cache, "192.0.2.8").as_deref(),
+            cached_ban(&cache, "192.0.2.8", &ranges).as_deref(),
             Some("ban_active")
         );
         for fail_open in [false, true] {
             assert_eq!(
-                lapi_admission(&cache, &config(true, fail_open), "192.0.2.8"),
+                lapi_admission(&cache, &config(true, fail_open), "192.0.2.8", &ranges),
                 Admission::Banned
             );
         }
         assert_eq!(
-            lapi_admission(&cache, &config(true, false), "192.0.2.9"),
+            lapi_admission(&cache, &config(true, false), "192.0.2.9", &ranges),
             Admission::Unavailable
         );
         assert_eq!(
-            lapi_admission(&cache, &config(true, true), "192.0.2.9"),
+            lapi_admission(&cache, &config(true, true), "192.0.2.9", &ranges),
             Admission::Allow
         );
         cache.0.insert(HEALTH_KEY.to_string(), vec![1]);
         assert_eq!(
-            lapi_admission(&cache, &config(true, false), "192.0.2.9"),
+            lapi_admission(&cache, &config(true, false), "192.0.2.9", &ranges),
             Admission::Allow
         );
     }
 
     #[test]
+    fn versioned_index_matches_scan_across_workers_and_overlaps() {
+        let mut a = RangeCache::default();
+        let mut b = RangeCache::default();
+        let ip = parse_ipv4("10.1.2.3").unwrap();
+        let mut rows = vec![live_range("192.0.2.0/24"); 64];
+        rows.push(with_expiry(20, &encode_range("10.0.0.0/8").unwrap().1));
+        rows.push(live_range("10.1.2.0/24"));
+        let mut blob = rows.concat();
+        for version in [Some(1), Some(2), None, Some(3)] {
+            for worker in [&mut a, &mut b] {
+                for now in [19, 20, 10_000] {
+                    let hit = worker
+                        .v4
+                        .matching_records(ip.to_be_bytes(), &blob, version, now);
+                    assert_eq!(match_v4_range(ip, hit, now), match_v4_range(ip, &blob, now));
+                }
+            }
+            rows.rotate_right(1);
+            rows[0] = live_range("203.0.113.0/24");
+            blob = rows.concat();
+        }
+        assert!(a
+            .v4
+            .matching_records(ip.to_be_bytes(), &[], None, 1)
+            .is_empty());
+    }
+
+    #[test]
+    fn indexed_ipv6_keeps_first_live_match_after_deletions() {
+        let mut cache = RangeCache::default();
+        let ip = parse_ipv6("2001:db8::1").unwrap();
+        let mut rows = vec![live_range("::1/128"); 64];
+        rows.push(live_range("::/0"));
+        rows.push(live_range("2001:db8::/32"));
+        rows.push(live_range("2001:db8::1/128"));
+        for version in 1..=4 {
+            let blob = rows.concat();
+            for now in [1, 10_000] {
+                let hit = cache
+                    .v6
+                    .matching_records(ip.to_be_bytes(), &blob, Some(version), now);
+                assert_eq!(match_v6_range(ip, hit, now), match_v6_range(ip, &blob, now));
+            }
+            if version < 4 {
+                rows[63 + version as usize] = live_range("::1/128");
+            }
+        }
+    }
+
+    #[test]
+    fn changed_length_rebuilds_the_index_and_small_tables_drop_it() {
+        let mut index = PrefixIndex::default();
+        let ip = parse_ipv4("10.0.0.1").unwrap().to_be_bytes();
+        let mut blob = live_range("203.0.113.0/24").repeat(64);
+        assert!(index.matching_records(ip, &blob, Some(1), 1).is_empty());
+        blob.extend(live_range("10.0.0.0/8"));
+        assert_eq!(
+            index.matching_records(ip, &blob, Some(1), 1),
+            live_range("10.0.0.0/8")
+        );
+        blob.truncate(63 * RANGE_V4_RECORD);
+        assert_eq!(index.matching_records(ip, &blob, Some(1), 1), blob);
+        assert!(index.version.is_none());
+        assert!(index.groups.is_empty());
+    }
+
+    #[test]
+    fn same_length_replacement_and_refresh_invalidate_cached_offsets() {
+        let ip = parse_ipv4("10.0.0.1").unwrap();
+        let mut cache = RangeCache::default();
+        let mut rows = vec![live_range("203.0.113.0/24"); 64];
+        for (cas, replacement, expected) in [
+            (Some(1), live_range("203.0.113.0/24"), false),
+            (Some(2), live_range("10.0.0.0/8"), true),
+            (
+                Some(3),
+                with_expiry(1, &encode_range("10.0.0.0/8").unwrap().1),
+                false,
+            ),
+            (None, live_range("10.0.0.0/8"), true),
+            (None, live_range("203.0.113.0/24"), false),
+        ] {
+            rows[10] = replacement;
+            let blob = rows.concat();
+            let hit = cache.v4.matching_records(ip.to_be_bytes(), &blob, cas, 1);
+            assert_eq!(match_v4_range(ip, hit, 1).is_some(), expected);
+        }
+    }
+
+    // Build a blob record that is live well past the test clock
+    fn live_range(cidr: &str) -> Vec<u8> {
+        let (_, key) = encode_range(cidr).expect("should encode");
+        with_expiry(10_000, &key)
+    }
+
+    #[test]
     fn shared_lookup_matches_both_cidr_families() {
+        let ranges = RefCell::default();
         let mut cache = Cache(HashMap::new());
         for (cidr, key, matching, other) in [
             ("192.0.2.0/24", RANGES_V4_KEY, "192.0.2.8", "198.51.100.8"),
@@ -633,10 +827,10 @@ mod tests {
         ] {
             let (_, value) = encode_range(cidr).unwrap();
             cache.0.insert(key.to_string(), with_expiry(2000, &value));
-            assert!(cached_ban(&cache, matching).is_some());
-            assert!(cached_ban(&cache, other).is_none());
+            assert!(cached_ban(&cache, matching, &ranges).is_some());
+            assert!(cached_ban(&cache, other, &ranges).is_none());
             cache.0.insert(key.to_string(), with_expiry(999, &value));
-            assert!(cached_ban(&cache, matching).is_none());
+            assert!(cached_ban(&cache, matching, &ranges).is_none());
         }
     }
 
@@ -654,6 +848,7 @@ mod tests {
             config(true, false),
             42,
             registry.clone(),
+            Default::default(),
         ));
         assert!(registry.borrow().is_empty());
     }

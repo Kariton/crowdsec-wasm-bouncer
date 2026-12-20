@@ -1,5 +1,6 @@
 use proxy_wasm::traits::*;
 use proxy_wasm::types::*;
+
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -352,6 +353,7 @@ pub struct CrowdSecHttpContext {
     config: Config,
     context_id: u32,
     registry: Registry,
+    ranges: SharedRanges,
     ip: String,
     path: String,
     method: String,
@@ -373,11 +375,17 @@ pub struct CrowdSecHttpContext {
 }
 
 impl CrowdSecHttpContext {
-    pub(crate) fn new(config: Config, context_id: u32, registry: Registry) -> Self {
+    pub(crate) fn new(
+        config: Config,
+        context_id: u32,
+        registry: Registry,
+        ranges: SharedRanges,
+    ) -> Self {
         Self {
             config,
             context_id,
             registry,
+            ranges,
             ip: String::new(),
             path: String::new(),
             method: String::new(),
@@ -738,7 +746,7 @@ impl HttpContext for CrowdSecHttpContext {
         log::info!("Request: {} {} from {}", self.method, self.path, self.ip);
 
         self.ip = normalize_ip(&self.ip).unwrap_or_default();
-        match lapi_admission(self, &self.config.crowdsec.lapi, &self.ip) {
+        match lapi_admission(self, &self.config.crowdsec.lapi, &self.ip, &self.ranges) {
             Admission::Allow => {}
             Admission::Banned => {
                 self.reject(
@@ -963,7 +971,8 @@ mod tests {
             br#"{"crowdsec":{"lapi":{"cluster":"lapi"},"appsec":{"key":"test-key"}}}"#,
         )
         .unwrap();
-        let mut context = CrowdSecHttpContext::new(config, 1, Default::default());
+        let mut context =
+            CrowdSecHttpContext::new(config, 1, Default::default(), Default::default());
         for original_host in ["", "site.example.com:8080"] {
             context.host = original_host.to_string();
             for host in ["", "appsec.example.com", "appsec.example.com:8443"] {

@@ -163,8 +163,7 @@ fn merge_ip_bans(
 /// body_size; deployments with larger blocklists can raise the configured cap.
 const MAX_LAPI_RESPONSE_BODY_SIZE: usize = 32 * 1024 * 1024;
 
-/// Default cap on stored Range decisions per address family. Each one is scanned on every
-/// request, so this bounds both shared-data memory and the per-request match cost.
+/// Default bound on shared-data copies and the worker index size per address family
 const MAX_RANGE_DECISIONS: usize = 4096;
 
 /// Shared-data flag marking the full `startup=true` pull as done.
@@ -273,6 +272,7 @@ pub struct CrowdSecPlugin {
     context_id: u32,
     network: bool,
     registry: Registry,
+    ranges: SharedRanges,
     generation: u64,
     pending_token: Option<u32>,
     pending_since: u64,
@@ -286,6 +286,7 @@ impl CrowdSecPlugin {
             context_id,
             network: false,
             registry: Rc::new(RefCell::new(HashMap::new())),
+            ranges: Rc::default(),
             generation: 0,
             pending_token: None,
             pending_since: 0,
@@ -444,7 +445,7 @@ impl CrowdSecPlugin {
             .map(|(&id, entry)| (id, entry.clone()))
             .collect();
         for (id, entry) in contexts {
-            if cached_ban(self, &entry.ip).is_none() {
+            if cached_ban(self, &entry.ip, &self.ranges).is_none() {
                 continue;
             }
             if proxy_wasm::hostcalls::set_effective_context(id).is_ok() {
@@ -1007,6 +1008,7 @@ impl RootContext for CrowdSecPlugin {
             self.config.as_ref()?.clone(),
             context_id,
             self.registry.clone(),
+            Rc::clone(&self.ranges),
         )))
     }
 
@@ -1015,6 +1017,7 @@ impl RootContext for CrowdSecPlugin {
             self.config.as_ref()?.crowdsec.lapi.clone(),
             context_id,
             self.registry.clone(),
+            Rc::clone(&self.ranges),
         )))
     }
 

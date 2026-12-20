@@ -444,9 +444,19 @@ def main():
                 assert echo_allowed(ports["tcp"], "127.0.0.3")
                 STATE.clear()
                 wait_for("removing host prefix restores TCP", lambda: echo_allowed(ports["tcp"]))
-                STATE.ban("127.0.0.0/29", scope="Range")
-                wait_for("IPv4 subnet blocks TCP", lambda: not echo_allowed(ports["tcp"]))
+                # Exercise the indexed path on both the HTTP and network roots
+                for i in range(64):
+                    STATE.ban(f"10.0.{i}.0/24", scope="Range")
+                with connect(ports["tcp"]) as idle:
+                    idle.sendall(b"test")
+                    assert idle.recv(4) == b"test"
+                    STATE.ban("127.0.0.0/29", scope="Range")
+                    wait_for("indexed subnet closes idle TCP", lambda: closed(idle))
+                wait_for("indexed IPv4 subnet blocks TCP", lambda: not echo_allowed(ports["tcp"]))
+                wait_for("indexed IPv4 subnet blocks TLS", lambda: not echo_allowed(ports["tls"], tls=True))
+                wait_for("indexed IPv4 subnet blocks HTTP", lambda: http_status(ports["http_only"]) == 403)
                 STATE.clear()
+                wait_for("clearing indexed subnets restores HTTP", lambda: http_status(ports["http_only"]) == 200)
                 STATE.ban("0:0:0:0:0:0:0:1")
                 wait_for("canonical IPv6 exact decisions block", lambda: not echo_allowed(ports["v6"], "::1", ipv6=True))
                 STATE.clear()
@@ -455,8 +465,10 @@ def main():
                 wait_for("IPv6 host prefix blocks", lambda: not echo_allowed(ports["v6"], "::1", ipv6=True))
                 STATE.clear()
                 wait_for("removing host prefix restores IPv6", lambda: echo_allowed(ports["v6"], "::1", ipv6=True))
+                for i in range(64):
+                    STATE.ban(f"2001:db8:{i:x}::/48", scope="Range")
                 STATE.ban("::/120", scope="Range")
-                wait_for("IPv6 subnet blocks TCP", lambda: not echo_allowed(ports["v6"], "::1", ipv6=True))
+                wait_for("indexed IPv6 subnet blocks TCP", lambda: not echo_allowed(ports["v6"], "::1", ipv6=True))
                 STATE.clear()
                 wait_for("CIDR removals restore traffic", lambda: echo_allowed(ports["v6"], "::1", ipv6=True))
                 STATE.ban("127.0.0.2", seconds=3)

@@ -119,8 +119,14 @@ controls admission of new connections and HTTP requests while synchronization is
 unhealthy. Increase the limit or set it to `0` to allow the full snapshot to sync.
 Existing CIDRs can still have their TTL refreshed at capacity; expired and deleted
 records free capacity. Lowering the limit does not evict valid cached bans, though
-a full snapshot above the new limit will fail. Range matching scans the stored
-ranges, so raising or disabling the cap increases memory use and lookup cost.
+a full snapshot above the new limit will fail.
+
+After an exact-IP miss, HTTP and network filters read the current range table
+for the address family. With at least 64 ranges and a shared-data version,
+each worker caches record offsets grouped by network mask. A change to the
+version or table length triggers a rebuild on the next lookup. Smaller or
+unversioned tables use a linear scan. Raising the cap increases the amount
+of data copied per lookup and the memory used by each worker's index.
 
 Bare addresses, IPv4 `/32` and IPv6 `/128` use the exact-IP lookup under
 either scope. They do not consume range slots. Decisions for the same host
