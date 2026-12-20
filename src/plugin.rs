@@ -1,7 +1,8 @@
 use proxy_wasm::traits::*;
 use proxy_wasm::types::*;
 
-use serde::Deserialize;
+use serde::de::{SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
@@ -16,9 +17,9 @@ use crate::network::*;
 #[derive(Deserialize)]
 struct DecisionsResponse {
     #[serde(default)]
-    new: Option<Vec<Decision>>,
+    new: Option<DecisionBatch<true>>,
     #[serde(default)]
-    deleted: Option<Vec<Decision>>,
+    deleted: Option<DecisionBatch<false>>,
 }
 
 #[derive(Deserialize)]
@@ -127,31 +128,138 @@ impl ScopeWarnings {
     }
 }
 
+struct IPUpdate {
+    ip: IpAddr,
+    id: i64,
+    ttl_ms: Option<u64>,
+    scenario: String,
+}
+
+// Stage each entry directly in the writer's buffers. No shared-data calls are
+// made until serde has validated both arrays and the end of the JSON document
+#[derive(Default)]
+struct DecisionBatch<const ADD: bool> {
+    count: usize,
+    ips: Vec<IPUpdate>,
+    v4: Vec<Vec<u8>>,
+    v6: Vec<Vec<u8>>,
+    warnings: ScopeWarnings,
+}
+
+impl<'de, const ADD: bool> Deserialize<'de> for DecisionBatch<ADD> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(Self::default())
+    }
+}
+
+impl<'de, const ADD: bool> Visitor<'de> for DecisionBatch<ADD> {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("an array of LAPI decisions")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(mut self, mut seq: S) -> Result<Self, S::Error> {
+        loop {
+            match seq.next_element::<Decision>() {
+                Ok(Some(decision)) => self.stage(decision),
+                Ok(None) => return Ok(self),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl<const ADD: bool> DecisionBatch<ADD> {
+    fn stage(&mut self, d: Decision) {
+        self.count += 1;
+        if !d.decision_type.eq_ignore_ascii_case("ban") {
+            if ADD {
+                log::info!(
+                    "Ignoring unsupported decision type {} for {}",
+                    d.decision_type,
+                    d.value
+                );
+            }
+            return;
+        }
+        let ttl_ms = if ADD {
+            match parse_go_duration_ms(&d.duration) {
+                Some(ms) if ms <= 0 => {
+                    log::debug!("Decision for {} has already elapsed, skipping", d.value);
+                    return;
+                }
+                Some(ms) => Some(ms as u64),
+                None => {
+                    log::warn!(
+                        "Decision for {} has an unparseable duration {:?}, applying default TTL",
+                        d.value,
+                        d.duration
+                    );
+                    Some(DEFAULT_DECISION_TTL_MS as u64)
+                }
+            }
+        } else {
+            None
+        };
+        match self.warnings.classify(&d) {
+            Target::IP(ip) => self.ips.push(IPUpdate {
+                ip,
+                id: d.host_id(),
+                ttl_ms,
+                scenario: if ADD { d.scenario } else { String::new() },
+            }),
+            Target::Range(is_v6, cidr) => {
+                // Additions reserve their expiry field with a relative TTL until parsing finishes
+                let record = match ttl_ms {
+                    Some(ms) => with_expiry(ms, &cidr),
+                    None => cidr,
+                };
+                if is_v6 {
+                    self.v6.push(record);
+                } else {
+                    self.v4.push(record);
+                }
+            }
+            Target::Invalid if ADD => {
+                log::warn!("Skipping invalid IP or range decision: {}", d.value)
+            }
+            Target::Unsupported if ADD => log::info!(
+                "Ignoring decision with unsupported scope {} for {}",
+                d.scope,
+                d.value
+            ),
+            _ => {}
+        }
+    }
+}
+
+impl DecisionBatch<true> {
+    fn set_range_expiry(&mut self, now: u64) {
+        for record in self.v4.iter_mut().chain(&mut self.v6) {
+            let ttl = u64::from_be_bytes(record[..EXPIRY_LEN].try_into().unwrap());
+            record[..EXPIRY_LEN].copy_from_slice(&now.saturating_add(ttl).to_be_bytes());
+        }
+    }
+}
+
 // Updates for this address are sorted by ID. Copy unaffected records once,
 // even when a blocklist refreshes multiple bans for the same host
-fn merge_ip_bans(
-    existing: &[u8],
-    updates: &[(IpAddr, &Decision, Option<u64>)],
-    now: u64,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(existing.len() + 20 + updates[0].1.scenario.len());
+fn merge_ip_bans(existing: &[u8], updates: &[IPUpdate], now: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(existing.len() + 20 + updates[0].scenario.len());
     for (until, id, scenario) in ip_bans(existing) {
-        if until > now
-            && updates
-                .binary_search_by_key(&id, |op| op.1.host_id())
-                .is_err()
-        {
+        if until > now && updates.binary_search_by_key(&id, |op| op.id).is_err() {
             append_ip_ban(&mut out, until, id, scenario);
         }
     }
-    for changes in updates.chunk_by(|a, b| a.1.host_id() == b.1.host_id()) {
-        let (_, decision, expiry) = changes[changes.len() - 1];
-        if let Some(until) = expiry {
+    for changes in updates.chunk_by(|a, b| a.id == b.id) {
+        let update = &changes[changes.len() - 1];
+        if let Some(ttl) = update.ttl_ms {
             append_ip_ban(
                 &mut out,
-                until,
-                decision.host_id(),
-                decision.scenario.as_bytes(),
+                now.saturating_add(ttl),
+                update.id,
+                update.scenario.as_bytes(),
             );
         }
     }
@@ -600,13 +708,13 @@ impl CrowdSecPlugin {
             .is_ok()
     }
 
-    fn apply_ip_updates(&self, updates: &mut [(IpAddr, &Decision, Option<u64>)], now: u64) -> bool {
+    fn apply_ip_updates(&self, updates: &mut [IPUpdate], now: u64) -> bool {
         if !self.pending_startup && updates.is_empty() {
             return true;
         }
 
         // Stable grouping preserves deletion-before-addition and the last refresh for each ID
-        updates.sort_by_key(|op| (op.0, op.1.host_id()));
+        updates.sort_by_key(|op| (op.ip, op.id));
         let (data, _) = self.get_shared_data(IP_INDEX_KEY);
         let mut ips: BTreeSet<IpAddr> =
             String::from_utf8_lossy(data.as_deref().unwrap_or_default())
@@ -614,9 +722,10 @@ impl CrowdSecPlugin {
                 .filter_map(|line| line.parse().ok())
                 .collect();
         let initial_count = ips.len();
-        for &(ip, _, expiry) in updates.iter() {
-            if expiry.is_some() {
-                ips.insert(ip);
+        drop(data);
+        for update in updates.iter() {
+            if update.ttl_ms.is_some() {
+                ips.insert(update.ip);
             }
         }
         // Index new keys first so a partial write can be reconciled on the next full pull
@@ -624,8 +733,8 @@ impl CrowdSecPlugin {
             return false;
         }
         let indexed_count = ips.len();
-        for group in updates.chunk_by(|a, b| a.0 == b.0) {
-            let ip = group[0].0;
+        for group in updates.chunk_by(|a, b| a.ip == b.ip) {
+            let ip = group[0].ip;
             let key = ip_key(ip);
             // A full snapshot replaces every ID, even when the host is still present
             let (existing, cas) = if self.pending_startup {
@@ -649,7 +758,7 @@ impl CrowdSecPlugin {
         if self.pending_startup && initial_count > 0 {
             let mut failed = false;
             ips.retain(|ip| {
-                if updates.binary_search_by_key(ip, |op| op.0).is_ok() {
+                if updates.binary_search_by_key(ip, |op| op.ip).is_ok() {
                     return true;
                 }
                 if self.set_shared_data(&ip_key(ip), None, None).is_err() {
@@ -723,125 +832,42 @@ impl CrowdSecPlugin {
             }
         };
 
-        let new = resp.new.unwrap_or_default();
+        drop(body);
+        let mut new = resp.new.unwrap_or_default();
         let deleted = resp.deleted.unwrap_or_default();
-        let mut ip_updates = Vec::new();
-        let now = self
-            .get_current_time()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-
-        let mut v4_add = Vec::new();
-        let mut v6_add = Vec::new();
-        let mut v4_remove = Vec::new();
-        let mut v6_remove = Vec::new();
-        let mut applied = 0;
-
-        let mut warnings = ScopeWarnings::default();
-
-        // A replacement in the same delta must survive deletion of the old ban
-        for d in &deleted {
-            if !d.decision_type.eq_ignore_ascii_case("ban") {
-                continue;
-            }
-            match warnings.classify(d) {
-                Target::IP(ip) => {
-                    if !self.pending_startup {
-                        ip_updates.push((ip, d, None));
-                    }
-                }
-                Target::Range(true, cidr) => v6_remove.push(cidr),
-                Target::Range(false, cidr) => v4_remove.push(cidr),
-                Target::Invalid | Target::Unsupported | Target::ScopeMismatch => {}
-            }
-        }
-
-        for d in &new {
-            // Only "ban" is enforceable here. A captcha decision has no challenge flow on
-            // this path and any other type is unknown, so storing them would turn them
-            // into silent hard blocks.
-            if !d.decision_type.eq_ignore_ascii_case("ban") {
-                log::info!(
-                    "Ignoring unsupported decision type {} for {}",
-                    d.decision_type,
-                    d.value
-                );
-                continue;
-            }
-
-            let ttl_ms = match parse_go_duration_ms(&d.duration) {
-                Some(ms) if ms <= 0 => {
-                    log::debug!("Decision for {} has already elapsed, skipping", d.value);
-                    continue;
-                }
-                Some(ms) => ms,
-                None => {
-                    log::warn!(
-                        "Decision for {} has an unparseable duration {:?}, applying default TTL",
-                        d.value,
-                        d.duration
-                    );
-                    DEFAULT_DECISION_TTL_MS
-                }
-            };
-            let expires_at = now.saturating_add(ttl_ms as u64);
-
-            match warnings.classify(d) {
-                Target::IP(ip) => {
-                    ip_updates.push((ip, d, Some(expires_at)));
-                    applied += 1;
-                }
-                Target::Range(is_v6, cidr) => {
-                    let record = with_expiry(expires_at, &cidr);
-                    if is_v6 {
-                        v6_add.push(record);
-                    } else {
-                        v4_add.push(record);
-                    }
-                    applied += 1;
-                }
-                Target::ScopeMismatch => {}
-                Target::Invalid => log::warn!("Skipping invalid IP or range decision: {}", d.value),
-                Target::Unsupported => log::info!(
-                    "Ignoring decision with unsupported scope {} for {}",
-                    d.scope,
-                    d.value
-                ),
-            }
-        }
-
-        if warnings.corrected + warnings.skipped > 0 {
+        let applied = new.ips.len() + new.v4.len() + new.v6.len();
+        let corrected = new.warnings.corrected + deleted.warnings.corrected;
+        let skipped = new.warnings.skipped + deleted.warnings.skipped;
+        if corrected + skipped > 0 {
             log::warn!(
                 "Ip-scoped subnets in sync: treated {} from lists as ranges, skipped {} from other or missing origins",
-                warnings.corrected, warnings.skipped
+                corrected, skipped
             );
         }
 
-        if self
-            .update_range_blob(
-                RANGES_V4_KEY,
-                RANGE_V4_RECORD,
-                &v4_add,
-                &v4_remove,
-                now,
-                self.pending_startup,
-            )
-            .is_err()
-            || self
-                .update_range_blob(
-                    RANGES_V6_KEY,
-                    RANGE_V6_RECORD,
-                    &v6_add,
-                    &v6_remove,
-                    now,
-                    self.pending_startup,
-                )
+        let now = now_millis(self);
+        new.set_range_expiry(now);
+        for (key, width, add, remove) in [
+            (RANGES_V4_KEY, RANGE_V4_RECORD, new.v4, deleted.v4),
+            (RANGES_V6_KEY, RANGE_V6_RECORD, new.v6, deleted.v6),
+        ] {
+            if self
+                .update_range_blob(key, width, &add, &remove, now, self.pending_startup)
                 .is_err()
-        {
-            return false;
+            {
+                return false;
+            }
         }
 
+        // Stable sorting applies the last operation per ID. Skip deletions on
+        // full snapshots because the exact-IP index reconciles absent hosts
+        let mut ip_updates = if self.pending_startup || deleted.ips.is_empty() {
+            new.ips
+        } else {
+            let mut updates = deleted.ips;
+            updates.extend(new.ips);
+            updates
+        };
         if !self.apply_ip_updates(&mut ip_updates, now) {
             return false;
         }
@@ -859,9 +885,9 @@ impl CrowdSecPlugin {
 
         log::info!(
             "Synced decisions: +{} new ({} applied), -{} deleted",
-            new.len(),
+            new.count,
             applied,
-            deleted.len()
+            deleted.count
         );
         true
     }
@@ -1108,6 +1134,15 @@ mod tests {
         assert_eq!(ban("Country", "10.0.0.0/8").classify(), Target::Unsupported);
     }
 
+    fn host_update(ip: IpAddr, decision: &Decision, ttl_ms: Option<u64>) -> IPUpdate {
+        IPUpdate {
+            ip,
+            id: decision.host_id(),
+            ttl_ms,
+            scenario: decision.scenario.clone(),
+        }
+    }
+
     #[test]
     fn host_aliases_without_ids_can_be_deleted_independently() {
         let bare = ban("Ip", "192.0.2.1");
@@ -1117,18 +1152,18 @@ mod tests {
         let data = merge_ip_bans(
             &[],
             &[
-                (ip, &range, Some(30)),
-                (ip, &host, Some(20)),
-                (ip, &bare, Some(10)),
+                host_update(ip, &range, Some(30)),
+                host_update(ip, &host, Some(20)),
+                host_update(ip, &bare, Some(10)),
             ],
             0,
         );
-        let data = merge_ip_bans(&data, &[(ip, &host, None)], 1);
+        let data = merge_ip_bans(&data, &[host_update(ip, &host, None)], 1);
         assert_eq!(
             ip_bans(&data).map(|ban| ban.0).collect::<Vec<_>>(),
             [30, 10]
         );
-        assert!(merge_ip_bans(&data, &[(ip, &range, None)], 10).is_empty());
+        assert!(merge_ip_bans(&data, &[host_update(ip, &range, None)], 10).is_empty());
     }
 
     #[test]
@@ -1138,13 +1173,80 @@ mod tests {
         let mut second = ban("Ip", "2001:db8::1/128");
         second.id = 2;
         let ip = "2001:db8::1".parse().unwrap();
-        let data = merge_ip_bans(&[], &[(ip, &first, Some(10)), (ip, &second, Some(20))], 0);
-        let data = merge_ip_bans(&data, &[(ip, &first, None), (ip, &first, Some(30))], 1);
+        let data = merge_ip_bans(
+            &[],
+            &[
+                host_update(ip, &first, Some(10)),
+                host_update(ip, &second, Some(20)),
+            ],
+            0,
+        );
+        let data = merge_ip_bans(
+            &data,
+            &[
+                host_update(ip, &first, None),
+                host_update(ip, &first, Some(29)),
+            ],
+            1,
+        );
         assert_eq!(ip_bans(&data).count(), 2);
-        let data = merge_ip_bans(&data, &[(ip, &second, None)], 2);
+        let data = merge_ip_bans(&data, &[host_update(ip, &second, None)], 2);
         assert_eq!(ip_bans(&data).collect::<Vec<_>>(), [(30, 1, &b"test"[..])]);
         for len in 0..data.len() {
             assert!(ip_bans(&data[..len]).next().is_none());
+        }
+    }
+
+    #[test]
+    fn stage_mixed_decisions_without_losing_order_or_ttl() {
+        let response = serde_json::from_slice::<DecisionsResponse>(
+            br#"{
+            "deleted":[
+                {"type":"captcha","scope":"ip","value":"1.2.3.4","scenario":""},
+                {"type":"ban","scope":"Range","value":"10.0.0.1/8","scenario":""}
+            ],
+            "new":[
+                {"type":"Ban","scope":"Ip","value":"1.2.3.4/32","id":23,"scenario":"a\u002fb","duration":"2s"},
+                {"type":"ban","scope":"Ip","origin":"lists","value":"2001:db8::1/32","scenario":""},
+                {"type":"ban","scope":"Ip","value":"1.2.3.4","scenario":"","duration":"0"},
+                {"type":"captcha","scope":"Ip","value":"1.2.3.4","scenario":""}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let mut new = response.new.unwrap();
+        assert_eq!(new.count, 4);
+        assert_eq!(new.ips.len(), 1);
+        assert_eq!(new.ips[0].ip.to_string(), "1.2.3.4");
+        assert_eq!(new.ips[0].id, 23);
+        assert_eq!(new.ips[0].scenario, "a/b");
+        assert_eq!(new.ips[0].ttl_ms, Some(2000));
+        assert_eq!(new.warnings.corrected, 1);
+        new.set_range_expiry(1000);
+        assert_eq!(
+            new.v6,
+            [with_expiry(
+                3_601_000,
+                &encode_range("2001:db8::/32").unwrap().1
+            )]
+        );
+        let deleted = response.deleted.unwrap();
+        assert_eq!(deleted.count, 2);
+        assert!(deleted.ips.is_empty());
+        assert_eq!(deleted.v4, [encode_range("10.0.0.0/8").unwrap().1]);
+    }
+
+    #[test]
+    fn stage_requires_a_complete_response() {
+        let empty = serde_json::from_slice::<DecisionsResponse>(br#"{"new":null}"#).unwrap();
+        assert!(empty.new.is_none() && empty.deleted.is_none());
+        for body in [
+            br#"{"new":[{"type":"ban","scope":"Ip","value":"1.2.3.4","scenario":"x"}],"deleted":["#
+                .as_slice(),
+            br#"{"deleted":[{"type":"ban","scope":"Ip","value":"1.2.3.4"}]}"#,
+            br#"{"new":[]} trailing"#,
+        ] {
+            assert!(serde_json::from_slice::<DecisionsResponse>(body).is_err());
         }
     }
 

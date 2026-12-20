@@ -93,9 +93,12 @@ function filter(maxRanges = 4096) {
     return {
         advance(ms) { now += ms; },
         sync(add, deleted = [], responseStatus = 200) {
+            this.syncRaw(JSON.stringify({ new: add, deleted }), responseStatus);
+        },
+        syncRaw(payload, responseStatus = 200) {
             lapiStatus = responseStatus;
             now += 1000;
-            body = Buffer.from(JSON.stringify({ new: add, deleted }));
+            body = Buffer.from(payload);
             const previous = token;
             wasm.proxy_on_tick(1);
             assert.equal(token, previous + 1);
@@ -117,6 +120,26 @@ function ban(value, duration = "1h") {
     const scope = value.includes("/") ? "Range" : "Ip";
     return { type: "ban", scope, value, duration, scenario: "overlap" };
 }
+
+test("malformed stream responses leave host and subnet decisions unchanged", () => {
+    const vm = filter();
+    const previous = [ban("192.0.2.9"), ban("2001:db8:1::/48")];
+    const replacement = [ban("198.51.100.1/32"), ban("2001:db8:2::/48")];
+    const delta = JSON.stringify({ new: replacement, deleted: previous });
+    for (const payload of [delta.slice(0, -2), delta + " trailing"]) {
+        vm.sync(previous);
+        vm.syncRaw(payload);
+        vm.check("192.0.2.9", 403);
+        vm.check("2001:db8:1::9", 403);
+        vm.check("198.51.100.1", 503);
+        vm.check("2001:db8:2::9", 503);
+    }
+    vm.sync(replacement);
+    vm.check("192.0.2.9", 200);
+    vm.check("2001:db8:1::9", 200);
+    vm.check("198.51.100.1", 403);
+    vm.check("2001:db8:2::9", 403);
+});
 
 for (const [family, parent, child, ip, sibling, outside] of [
     ["IPv4", "10.0.0.0/8", "10.1.0.0/16", "10.1.2.3", "10.1.2.4", "10.2.0.1"],
