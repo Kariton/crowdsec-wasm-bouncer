@@ -57,6 +57,9 @@ jobs:
       - name: Test network and combined filters
         run: python3 tests/network_integration.py
 
+      - name: Overlapping LAPI decisions
+        run: node --test tests/overlapping-decisions.mjs
+
       - name: Start services
         run: make docker-up
 
